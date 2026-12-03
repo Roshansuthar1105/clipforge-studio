@@ -3,6 +3,7 @@ import { X, Download, Share2, Subtitles } from 'lucide-react';
 import { useLockBodyScroll } from '../../hooks/useLockBodyScroll';
 import { apiClient } from '../../api/client';
 import type { SubtitleCue, SubtitleStyle, TextOverlayConfig } from '../../types';
+import { cleanHighlightToken, isWordPreviewHighlighted } from '../../utils/clipUtils';
 
 interface PhonePlayerModalProps {
   isOpen: boolean;
@@ -31,30 +32,36 @@ export const PhonePlayerModal: React.FC<PhonePlayerModalProps> = ({
   const [isBurned, setIsBurned] = useState(false);
 
   useEffect(() => {
-    if (isOpen && videoName) {
-      setCurrentTime(0);
-      apiClient
-        .getClipSubtitles(videoName)
-        .then((data) => {
-          if (data) {
-            setCues(data.cues || []);
-            const s = data.styles || data.style;
-            if (s) {
-              setStyle(s);
-            }
-            if (data.overlays && data.overlays.length > 0) {
-              setOverlay(data.overlays[0]);
-            }
-            setIsBurned(Boolean(data.has_subtitles));
-          }
-        })
-        .catch(() => {});
-    } else {
-      setCues([]);
-      setStyle(null);
-      setOverlay(null);
-      setIsBurned(false);
-    }
+    if (!isOpen || !videoName) return;
+    let cancelled = false;
+    apiClient
+      .getClipSubtitles(videoName)
+      .then((data) => {
+        if (cancelled) return;
+        setCurrentTime(0);
+        if (data) {
+          setCues(data.cues || []);
+          const s = data.styles || data.style;
+          setStyle(s || null);
+          setOverlay(data.overlays && data.overlays.length > 0 ? data.overlays[0] : null);
+          setIsBurned(Boolean(data.has_subtitles));
+        } else {
+          setCues([]);
+          setStyle(null);
+          setOverlay(null);
+          setIsBurned(false);
+        }
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setCues([]);
+        setStyle(null);
+        setOverlay(null);
+        setIsBurned(false);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [isOpen, videoName]);
 
   if (!isOpen || !videoUrl) return null;
@@ -181,8 +188,8 @@ export const PhonePlayerModal: React.FC<PhonePlayerModalProps> = ({
               >
                 {activeCue.words && activeCue.words.length > 0 ? (
                   activeCue.words.map((w, wIdx) => {
-                    const isWordActive = currentTime >= w.start && currentTime <= w.end;
-                    const isHighlighted = w.is_highlighted || isWordActive;
+                    const isHighlighted = isWordPreviewHighlighted(w, currentTime, style);
+                    const cleanWord = cleanHighlightToken(w.word).word;
 
                     return (
                       <span
@@ -194,7 +201,7 @@ export const PhonePlayerModal: React.FC<PhonePlayerModalProps> = ({
                           transition: 'color 0.05s ease',
                         }}
                       >
-                        {w.word}
+                        {cleanWord}
                       </span>
                     );
                   })

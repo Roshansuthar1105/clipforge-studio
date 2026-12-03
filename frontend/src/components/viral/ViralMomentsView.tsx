@@ -8,7 +8,6 @@ import {
   Zap,
   Clock,
   Loader2,
-  Check,
 } from 'lucide-react';
 import type { ViralMoment } from '../../types';
 import { apiClient, showToast } from '../../api/client';

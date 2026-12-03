@@ -20,6 +20,7 @@ import logging
 import subprocess
 import json
 import tempfile
+import uuid
 from pathlib import Path
 from typing import Optional
 
@@ -333,7 +334,7 @@ def ensure_instagram_compliant_clip(video_path: Path) -> tuple[Path, bool]:
 
     logger.info("[IG Reels] Optimizing video specs for Meta compliance (setsar=1, 48kHz audio)...")
     temp_dir = Path(tempfile.gettempdir())
-    out_file = temp_dir / f"meta_ig_{video_path.stem}.mp4"
+    out_file = temp_dir / f"meta_ig_{uuid.uuid4().hex[:8]}_{video_path.stem}.mp4"
 
     ffmpeg_cmd = [
         "ffmpeg", "-y",

@@ -17,6 +17,7 @@ from typing import Optional, Any, Dict, List
 
 from services.transcription_service import (
     get_groq_api_key,
+    get_groq_client,
     get_stored_transcript,
     transcribe_video_with_groq,
     BASE_DIR,
@@ -111,9 +112,7 @@ def detect_viral_moments_with_ai(
     if not segments:
         return []
 
-    from groq import Groq
-    # 120s timeout with retries to prevent connection timeouts
-    client = Groq(api_key=api_key, timeout=120.0, max_retries=3)
+    client = get_groq_client(timeout=120.0, max_retries=3)
 
     total_words = sum(len(str(s.get("text", "")).split()) for s in segments)
 
@@ -433,7 +432,10 @@ def generate_synthetic_timeline_transcript(video_path: Path, video_id: str) -> D
 def detect_viral_moments_for_video(
     video_path: Path,
     video_id: Optional[str] = None,
-    max_moments: int = 5
+    max_moments: int = 5,
+    min_duration: float = 25.0,
+    max_duration: float = 75.0,
+    force_refresh: bool = False,
 ) -> Dict[str, Any]:
     """
     Main entry point:
@@ -448,17 +450,23 @@ def detect_viral_moments_for_video(
     cache_path = BASE_DIR / "transcripts" / f"{vid}.viral_moments.json"
     alt_cache_path = (BASE_DIR / "transcripts" / f"{alt_vid}.viral_moments.json") if alt_vid else None
 
-    # Check disk cache (both vid and alt_vid)
-    for cp in (cache_path, alt_cache_path):
-        if cp and cp.exists():
-            try:
-                with open(cp, "r", encoding="utf-8") as f:
-                    cached = json.load(f)
-                    if cached.get("moments"):
-                        logger.info("Found cached viral moments for %s", vid)
-                        return cached
-            except Exception:
-                pass
+    # Check disk cache unless force_refresh or caller requested more moments than cached
+    if not force_refresh:
+        for cp in (cache_path, alt_cache_path):
+            if cp and cp.exists():
+                try:
+                    with open(cp, "r", encoding="utf-8") as f:
+                        cached = json.load(f)
+                        cached_moments = cached.get("moments") or []
+                        if len(cached_moments) >= max_moments:
+                            logger.info("Found cached viral moments for %s", vid)
+                            return {
+                                **cached,
+                                "moments": cached_moments[:max_moments],
+                                "total_moments": min(len(cached_moments), max_moments),
+                            }
+                except Exception:
+                    pass
 
     # Retrieve or generate transcript (checks both vid and alt_vid)
     transcript = get_stored_transcript(vid)
@@ -475,7 +483,12 @@ def detect_viral_moments_for_video(
         logger.warning("No speech segments found or transcription failed for %s; generating heuristic timeline segments", vid)
         transcript = generate_synthetic_timeline_transcript(video_path, alt_vid or vid)
 
-    moments = detect_viral_moments_with_ai(transcript, max_moments=max_moments)
+    moments = detect_viral_moments_with_ai(
+        transcript,
+        max_moments=max_moments,
+        min_duration=min_duration,
+        max_duration=max_duration,
+    )
     if not moments:
         moments = fallback_heuristic_viral_detection(transcript, max_moments=max_moments)
 

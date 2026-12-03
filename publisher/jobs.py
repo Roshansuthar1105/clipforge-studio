@@ -2,17 +2,20 @@
 publisher/jobs.py — Background multi-account publisher orchestrator and live status tracker.
 """
 
+import copy
 import os
 import re
 import uuid
 import datetime
 import threading
+import urllib.parse
 from pathlib import Path
 from typing import Optional
 from urllib.parse import quote
 from dotenv import load_dotenv
 
 from storage import find_account
+from services.media_utils import extract_part_number, find_file_in_dir
 from publisher.models import PublishRequest, BatchPublishRequest, TargetStatus
 from publisher.youtube_publisher import upload_to_youtube
 from publisher.instagram_publisher import publish_to_instagram_reel
@@ -23,50 +26,40 @@ _batch_publish_jobs: dict[str, dict] = {}
 _jobs_lock = threading.Lock()
 
 
+def _snapshot_public_job(job: dict) -> dict:
+    """Return a thread-safe deep copy without internal keys like `_request`."""
+    snap = copy.deepcopy({k: v for k, v in job.items() if k != "_request"})
+    return snap
+
+
 def resolve_clip_file(clip_path_str: str) -> Path:
-    """Find the clip file on disk given a relative or absolute path, or filename."""
-    import urllib.parse
+    """Find the clip file safely on disk given a relative path, media URL, or filename."""
     unquoted = urllib.parse.unquote(clip_path_str)
-    
-    path = Path(unquoted)
-    if path.is_file():
-        return path.resolve()
-
-    raw_path = Path(clip_path_str)
-    if raw_path.is_file():
-        return raw_path.resolve()
-
-    # Try relative to project root
     project_root = Path(__file__).resolve().parent.parent
-    for candidate in [project_root / unquoted, project_root / clip_path_str]:
-        if candidate.is_file():
-            return candidate.resolve()
+    clips_dir = (project_root / "data" / "clips").resolve()
+    data_dir = (project_root / "data").resolve()
 
-    # Try searching within data/clips
-    clips_dir = project_root / "data" / "clips"
     clean_sub = unquoted.replace("\\", "/").strip("/")
-    if clean_sub.startswith("media/clips/"):
-        rel = clean_sub[len("media/clips/"):]
-        if (clips_dir / rel).is_file():
-            return (clips_dir / rel).resolve()
-    if clean_sub.startswith("clips/"):
-        rel = clean_sub[len("clips/"):]
-        if (clips_dir / rel).is_file():
-            return (clips_dir / rel).resolve()
+    for prefix in ("media/clips/", "clips/"):
+        if clean_sub.startswith(prefix):
+            clean_sub = clean_sub[len(prefix):]
 
-    if (clips_dir / clean_sub).is_file():
-        return (clips_dir / clean_sub).resolve()
-    if clips_dir.exists():
-        for p in clips_dir.rglob("*"):
-            if p.is_file() and (p.name == path.name or p.name == raw_path.name):
-                return p.resolve()
+    found = find_file_in_dir(clips_dir, clean_sub)
+    if found:
+        return found.resolve()
 
-    # Try searching anywhere in data/
-    data_dir = project_root / "data"
-    if data_dir.exists():
-        for p in data_dir.rglob("*"):
-            if p.is_file() and (p.name == path.name or p.name == raw_path.name):
-                return p.resolve()
+    # Check direct absolute/relative path ONLY if inside project's data directory
+    for raw_cand in (Path(unquoted), Path(clip_path_str), project_root / unquoted, project_root / clip_path_str):
+        try:
+            resolved = raw_cand.resolve()
+            if resolved.is_file() and (resolved.is_relative_to(data_dir)):
+                return resolved
+        except Exception:
+            continue
+
+    found_data = find_file_in_dir(data_dir, clean_sub)
+    if found_data:
+        return found_data.resolve()
 
     raise FileNotFoundError(f"Clip file could not be found: '{clip_path_str}'")
 
@@ -323,7 +316,7 @@ def _run_publish_job(job_id: str, request: PublishRequest, clip_file: Path) -> N
             job["status"] = "completed"
 
         job["finished_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
-        job_copy = dict(job)
+        job_copy = _snapshot_public_job(job)
 
     # Persist the finished run to data/publish_history.json
     try:
@@ -380,14 +373,14 @@ def start_publish_job(request: PublishRequest) -> dict:
     )
     thread.start()
 
-    return dict(job_entry)
+    return _snapshot_public_job(job_entry)
 
 
 def get_publish_job_status(job_id: str) -> dict | None:
     with _jobs_lock:
         job = _publish_jobs.get(job_id)
         if job:
-            return dict(job)
+            return _snapshot_public_job(job)
 
     # If not in active memory, check history file
     from publisher.history import get_publish_history
@@ -433,13 +426,8 @@ def _run_batch_publish_job(batch_id: str, request: BatchPublishRequest, start_in
             return
 
         # Determine actual part number of this clip (fallback to clip_idx + 1)
-        part_m = (
-            re.search(r"part[_\s\-]*(\d+)", clip_file.stem, re.IGNORECASE)
-            or re.search(r"viral[_\s\-]*#?(\d+)", clip_file.stem, re.IGNORECASE)
-            or re.search(r"[_\s\-](\d+)$", clip_file.stem)
-            or re.search(r"(\d+)$", clip_file.stem)
-        )
-        actual_part_num = int(part_m.group(1)) if part_m else (clip_idx + 1)
+        _, extracted_part, _ = extract_part_number(clip_file.name)
+        actual_part_num = extracted_part if extracted_part > 0 else (clip_idx + 1)
 
         raw_prefix = request.title_prefix or request.title
         if raw_prefix:
@@ -729,19 +717,8 @@ def start_batch_publish_job(request: BatchPublishRequest) -> dict:
     batch_id = uuid.uuid4().hex
     now = datetime.datetime.now(datetime.timezone.utc).isoformat()
 
-    # Ensure clip paths are strictly sorted ascending by part number (Part 1 to Part N)
-    def _extract_part_num(path_str: str) -> tuple:
-        stem = Path(path_str).stem
-        m = (
-            re.search(r"part[_\s\-]*(\d+)", stem, re.IGNORECASE)
-            or re.search(r"viral[_\s\-]*#?(\d+)", stem, re.IGNORECASE)
-            or re.search(r"[_\s\-](\d+)$", stem)
-            or re.search(r"(\d+)$", stem)
-        )
-        return (0, int(m.group(1)), stem) if m else (1, 0, stem)
-
     if request.clip_paths and len(request.clip_paths) > 1:
-        request.clip_paths = sorted(request.clip_paths, key=_extract_part_num)
+        request.clip_paths = sorted(request.clip_paths, key=extract_part_number)
 
     clips_list = []
     for clip_path in request.clip_paths:
@@ -804,7 +781,8 @@ def start_batch_publish_job(request: BatchPublishRequest) -> dict:
     )
     thread.start()
 
-    return batch_entry
+    with _jobs_lock:
+        return _snapshot_public_job(batch_entry)
 
 
 def retry_batch_publish_job(batch_id: str, skip_failed: bool = False) -> dict:
@@ -829,7 +807,7 @@ def retry_batch_publish_job(batch_id: str, skip_failed: bool = False) -> dict:
             batch["status"] = "completed"
             batch["all_done"] = True
             batch["error_message"] = None
-            return dict(batch)
+            return _snapshot_public_job(batch)
 
         # Reset queued status for clips starting from start_idx
         for idx in range(start_idx, len(request.clip_paths)):
@@ -844,6 +822,7 @@ def retry_batch_publish_job(batch_id: str, skip_failed: bool = False) -> dict:
         batch["failed_clip_index"] = None
         batch["failed_clip_name"] = None
         batch["error_message"] = None
+        snapshot = _snapshot_public_job(batch)
 
     thread = threading.Thread(
         target=_run_batch_publish_job,
@@ -852,12 +831,12 @@ def retry_batch_publish_job(batch_id: str, skip_failed: bool = False) -> dict:
     )
     thread.start()
 
-    return dict(batch)
+    return snapshot
 
 
 def get_batch_publish_job_status(batch_id: str) -> dict | None:
     with _jobs_lock:
         job = _batch_publish_jobs.get(batch_id)
         if job:
-            return dict(job)
+            return _snapshot_public_job(job)
     return None

@@ -8,7 +8,6 @@ import {
   HardDrive,
   LogOut,
   ChevronDown,
-  Sparkles,
   Menu,
   X,
   Gauge,

@@ -11,7 +11,6 @@ import {
   Layers,
   Sparkles,
   Sliders,
-  Check,
   Clock,
   Eye,
   Subtitles,
@@ -20,13 +19,13 @@ import {
   AlignLeft,
   AlignCenter,
   AlignRight,
-  CheckCircle2,
   FolderOpen,
   X,
   Copy,
 } from 'lucide-react';
 import { useSubtitleStore, STYLE_PRESETS } from '../../stores/useSubtitleStore';
 import { apiClient, showToast } from '../../api/client';
+import { cleanHighlightToken, isWordPreviewHighlighted, normalizeSubtitleStyle, syncCueWords } from '../../utils/clipUtils';
 
 interface SubtitleStudioViewProps {
   onBack: () => void;
@@ -37,7 +36,6 @@ export const SubtitleStudioView: React.FC<SubtitleStudioViewProps> = ({ onBack }
     clipName,
     clipUrl,
     isGroupMode,
-    folderPath,
     groupClipsCount,
     cues,
     caption,
@@ -117,34 +115,15 @@ export const SubtitleStudioView: React.FC<SubtitleStudioViewProps> = ({ onBack }
         .then((data) => {
           if (data && data.cues) {
             const rawStyles: any = data.styles || data.style || {};
-            const curStyle = useSubtitleStore.getState().style;
+            const curState = useSubtitleStore.getState();
             useSubtitleStore.setState({
               cues: data.cues,
-              style: {
-                ...curStyle,
-                ...rawStyles,
-                font_family: rawStyles.font_family || rawStyles.font_name || curStyle.font_family,
-                font_size: typeof rawStyles.font_size === 'number' ? rawStyles.font_size : curStyle.font_size,
-                text_color: rawStyles.text_color || rawStyles.primary_color || curStyle.text_color,
-                primary_color: rawStyles.primary_color || rawStyles.text_color || curStyle.primary_color,
-                highlight_color: rawStyles.highlight_color || curStyle.highlight_color,
-                outline_color: rawStyles.outline_color || curStyle.outline_color,
-                outline_width: typeof rawStyles.outline_width === 'number' ? rawStyles.outline_width : curStyle.outline_width,
-                shadow_depth: typeof rawStyles.shadow_depth === 'number' ? rawStyles.shadow_depth : curStyle.shadow_depth,
-                position_percent: typeof rawStyles.position_percent === 'number'
-                  ? rawStyles.position_percent
-                  : (typeof rawStyles.margin_v === 'number'
-                      ? Math.round((1 - rawStyles.margin_v / 1920) * 100)
-                      : curStyle.position_percent),
-                uppercase: typeof rawStyles.uppercase === 'boolean'
-                  ? rawStyles.uppercase
-                  : (rawStyles.text_transform ? rawStyles.text_transform === 'uppercase' : curStyle.uppercase),
-              },
+              style: normalizeSubtitleStyle(rawStyles, curState.style),
               overlay:
                 data.overlays && data.overlays.length > 0
-                  ? { ...useSubtitleStore.getState().overlay, ...data.overlays[0] }
-                  : useSubtitleStore.getState().overlay,
-              clipUrl: data.clean_url || useSubtitleStore.getState().clipUrl,
+                  ? { ...curState.overlay, ...data.overlays[0] }
+                  : curState.overlay,
+              clipUrl: data.clean_url || curState.clipUrl,
             });
           }
         })
@@ -409,8 +388,8 @@ export const SubtitleStudioView: React.FC<SubtitleStudioViewProps> = ({ onBack }
                 >
                   {activeCue.words && activeCue.words.length > 0 ? (
                     activeCue.words.map((w, wIdx) => {
-                      const isWordActive = currentTime >= w.start && currentTime <= w.end;
-                      const isHighlighted = w.is_highlighted || isWordActive;
+                      const isHighlighted = isWordPreviewHighlighted(w, currentTime, style);
+                      const cleanWord = cleanHighlightToken(w.word).word;
 
                       return (
                         <span
@@ -422,7 +401,7 @@ export const SubtitleStudioView: React.FC<SubtitleStudioViewProps> = ({ onBack }
                             transition: 'color 0.05s ease',
                           }}
                         >
-                          {w.word}
+                          {cleanWord}
                         </span>
                       );
                     })
@@ -580,6 +559,72 @@ export const SubtitleStudioView: React.FC<SubtitleStudioViewProps> = ({ onBack }
                   onChange={(e) => rechunkWordsPerScreen(+e.target.value)}
                   className="w-full accent-indigo-500 cursor-pointer"
                 />
+              </div>
+            </div>
+
+            {/* Highlight Mode, Case & Colors */}
+            <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 pt-1">
+              <div className="sm:col-span-2 p-2.5 rounded-2xl bg-slate-950/50 border border-white/5 flex items-center justify-between gap-2">
+                <span className="text-[11px] text-slate-400 font-semibold whitespace-nowrap">Highlight</span>
+                <div className="flex items-center gap-1">
+                  {(
+                    [
+                      ['active_word', 'Voice + Manual'],
+                      ['static', 'Manual Only'],
+                      ['disabled', 'Plain'],
+                    ] as const
+                  ).map(([modeKey, label]) => {
+                    const isActive = (style.highlight_mode || 'active_word') === modeKey;
+                    return (
+                      <button
+                        key={modeKey}
+                        type="button"
+                        onClick={() => setStyleValue('highlight_mode', modeKey)}
+                        className={`px-2 py-1 rounded-lg text-[10px] font-bold transition-all cursor-pointer ${
+                          isActive
+                            ? 'bg-indigo-600 text-white shadow-sm'
+                            : 'bg-white/5 text-slate-400 hover:text-white'
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setStyleValue('uppercase', !style.uppercase)}
+                className={`p-2.5 rounded-2xl border text-xs font-bold transition-all cursor-pointer flex items-center justify-between ${
+                  style.uppercase
+                    ? 'bg-indigo-600/15 border-indigo-500/40 text-indigo-200'
+                    : 'bg-slate-950/50 border-white/5 text-slate-400 hover:text-white'
+                }`}
+              >
+                <span>ALL CAPS</span>
+                <span className="font-mono text-[10px]">{style.uppercase ? 'ON' : 'OFF'}</span>
+              </button>
+
+              <div className="p-2.5 rounded-2xl bg-slate-950/50 border border-white/5 flex items-center justify-between gap-2">
+                <label className="flex items-center gap-1.5 text-[11px] text-slate-400 cursor-pointer">
+                  <span>Text</span>
+                  <input
+                    type="color"
+                    value={style.text_color}
+                    onChange={(e) => setStyleValue('text_color', e.target.value)}
+                    className="w-6 h-6 rounded border border-white/10 bg-transparent cursor-pointer"
+                  />
+                </label>
+                <label className="flex items-center gap-1.5 text-[11px] text-slate-400 cursor-pointer">
+                  <span>Glow</span>
+                  <input
+                    type="color"
+                    value={style.highlight_color}
+                    onChange={(e) => setStyleValue('highlight_color', e.target.value)}
+                    className="w-6 h-6 rounded border border-white/10 bg-transparent cursor-pointer"
+                  />
+                </label>
               </div>
             </div>
           </div>
@@ -779,23 +824,29 @@ export const SubtitleStudioView: React.FC<SubtitleStudioViewProps> = ({ onBack }
                       onChange={(e) => updateCueText(idx, e.target.value)}
                     />
 
-                    {cue.words && cue.words.length > 0 && (
-                      <div className="flex flex-wrap gap-1.5 mt-2 pt-2 border-t border-white/5">
-                        {cue.words.map((w, wIdx) => (
-                          <span
-                            key={wIdx}
-                            className={`px-2.5 py-0.5 rounded-lg text-[10px] font-bold cursor-pointer transition-all ${
-                              w.is_highlighted
-                                ? 'bg-amber-400 text-black shadow-md shadow-amber-400/20'
-                                : 'bg-white/5 border border-white/10 text-slate-300 hover:border-white/30'
-                            }`}
-                            onClick={() => toggleWordHighlight(idx, wIdx)}
-                          >
-                            {w.word}
-                          </span>
-                        ))}
-                      </div>
-                    )}
+                    {(() => {
+                      const wordPills =
+                        cue.words && cue.words.length > 0
+                          ? cue.words
+                          : syncCueWords(cue.text, cue.start, cue.end);
+                      return wordPills.length > 0 ? (
+                        <div className="flex flex-wrap gap-1.5 mt-2 pt-2 border-t border-white/5">
+                          {wordPills.map((w, wIdx) => (
+                            <span
+                              key={wIdx}
+                              className={`px-2.5 py-0.5 rounded-lg text-[10px] font-bold cursor-pointer transition-all ${
+                                w.is_highlighted
+                                  ? 'bg-amber-400 text-black shadow-md shadow-amber-400/20'
+                                  : 'bg-white/5 border border-white/10 text-slate-300 hover:border-white/30'
+                              }`}
+                              onClick={() => toggleWordHighlight(idx, wIdx)}
+                            >
+                              {cleanHighlightToken(w.word).word}
+                            </span>
+                          ))}
+                        </div>
+                      ) : null;
+                    })()}
                   </div>
                 ))}
               </div>

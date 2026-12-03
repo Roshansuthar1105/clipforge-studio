@@ -1,0 +1,148 @@
+import type { SubtitleStyle, SubtitleWord } from '../types';
+
+const PART_PATTERN = /(?:part[_\s-]*|viral[_\s-]*#?|[_\s-])(\d+)$/i;
+const TRAILING_NUM_PATTERN = /(\d+)$/;
+const IGNORED_CLIP_SUFFIXES = ['_temp_burn.mp4', '_burn_temp.mp4', '.raw.mp4', '_raw.mp4'];
+
+export function isIgnoredClipFilename(name: string): boolean {
+  if (!name) return false;
+  const lower = name.toLowerCase();
+  return IGNORED_CLIP_SUFFIXES.some((suffix) => lower.endsWith(suffix));
+}
+
+export function extractPartNumber(name: string): number | undefined {
+  if (!name) return undefined;
+  const stem = name.replace(/\.[^/.]+$/, '');
+  const match = stem.match(PART_PATTERN) || stem.match(TRAILING_NUM_PATTERN);
+  return match ? parseInt(match[1], 10) : undefined;
+}
+
+export function sortClipsByPart<T extends { name: string; part_number?: number | null }>(clips: T[]): T[] {
+  return [...clips].sort((a, b) => {
+    const numA = typeof a.part_number === 'number' ? a.part_number : (extractPartNumber(a.name) ?? 999999);
+    const numB = typeof b.part_number === 'number' ? b.part_number : (extractPartNumber(b.name) ?? 999999);
+    if (numA !== numB) return numA - numB;
+    return a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
+  });
+}
+
+export function cleanBaseClipTitle(name: string): string {
+  if (!name) return '';
+  let s = name.replace(/\.[^/.]+$/, '').replace(/_/g, ' ');
+  s = s.replace(/[\s-_]+(?:part|viral)[\s-_]*\d*$/i, '');
+  s = s.replace(/[\s-_]+\d+$/, '');
+  const cleaned = s.replace(/\s+/g, ' ').trim();
+  return cleaned || name.replace(/\.[^/.]+$/, '').replace(/_/g, ' ');
+}
+
+export function normalizeSubtitleStyle(
+  rawStyles: (Partial<SubtitleStyle> & Record<string, unknown>) | undefined,
+  defaultStyle: SubtitleStyle
+): SubtitleStyle {
+  const raw = rawStyles || {};
+  const fontFamily = (raw.font_family || raw.font_name || defaultStyle.font_family) as string;
+  const textColor = (raw.text_color || raw.primary_color || defaultStyle.text_color) as string;
+  const primaryColor = (raw.primary_color || raw.text_color || defaultStyle.primary_color) as string;
+
+  const positionPercent =
+    typeof raw.position_percent === 'number'
+      ? raw.position_percent
+      : typeof raw.margin_v === 'number'
+        ? Math.round((1 - raw.margin_v / 1920) * 100)
+        : defaultStyle.position_percent;
+
+  const uppercase =
+    typeof raw.uppercase === 'boolean'
+      ? raw.uppercase
+      : raw.text_transform
+        ? raw.text_transform === 'uppercase'
+        : defaultStyle.uppercase;
+
+  const rawHighlightMode = raw.highlight_mode;
+  const highlightMode: 'active_word' | 'static' | 'disabled' =
+    rawHighlightMode === 'static' || rawHighlightMode === 'disabled' || rawHighlightMode === 'active_word'
+      ? rawHighlightMode
+      : rawHighlightMode === 'voice_synced'
+        ? 'active_word'
+        : (defaultStyle.highlight_mode ?? 'active_word');
+
+  return {
+    ...defaultStyle,
+    ...(raw as Partial<SubtitleStyle>),
+    font_family: fontFamily,
+    font_size: typeof raw.font_size === 'number' ? raw.font_size : defaultStyle.font_size,
+    text_color: textColor,
+    primary_color: primaryColor,
+    highlight_color: (raw.highlight_color as string) || defaultStyle.highlight_color,
+    highlight_mode: highlightMode,
+    outline_color: (raw.outline_color as string) || defaultStyle.outline_color,
+    outline_width: typeof raw.outline_width === 'number' ? raw.outline_width : defaultStyle.outline_width,
+    shadow_depth: typeof raw.shadow_depth === 'number' ? raw.shadow_depth : defaultStyle.shadow_depth,
+    position_percent: positionPercent,
+    uppercase,
+    text_transform: uppercase ? 'uppercase' : 'none',
+  };
+}
+
+export function cleanHighlightToken(token: string): { word: string; marked: boolean } {
+  const hadBracket = token.includes('[') && token.includes(']');
+  const hadAsterisk = token.startsWith('*') && token.endsWith('*') && token.length > 2;
+  const cleaned = token.replace(/[[\]*]/g, '').trim();
+  return { word: cleaned, marked: hadBracket || hadAsterisk };
+}
+
+export function syncCueWords(
+  text: string,
+  start: number,
+  end: number,
+  existingWords?: SubtitleWord[]
+): SubtitleWord[] {
+  const rawTokens = text
+    .split(/\s+/)
+    .map((t) => cleanHighlightToken(t))
+    .filter((t) => t.word.length > 0);
+
+  if (rawTokens.length === 0) return [];
+
+  const safeStart = Math.max(0, start);
+  const safeEnd = Math.max(safeStart + 0.1, end);
+  const step = (safeEnd - safeStart) / rawTokens.length;
+  const reuseTimings = existingWords && existingWords.length === rawTokens.length;
+
+  return rawTokens.map((tok, idx) => {
+    const prevByIdx = existingWords?.[idx];
+    const prevMatched =
+      prevByIdx && cleanHighlightToken(prevByIdx.word).word.toLowerCase() === tok.word.toLowerCase()
+        ? prevByIdx
+        : prevByIdx;
+    const isHighlighted = tok.marked || Boolean(prevMatched?.is_highlighted);
+
+    return {
+      word: tok.word,
+      start: reuseTimings && prevByIdx ? prevByIdx.start : +(safeStart + idx * step).toFixed(3),
+      end: reuseTimings && prevByIdx ? prevByIdx.end : +(safeStart + (idx + 1) * step).toFixed(3),
+      is_highlighted: isHighlighted,
+    };
+  });
+}
+
+export function isWordPreviewHighlighted(
+  word: SubtitleWord,
+  currentTime: number,
+  style: Pick<SubtitleStyle, 'highlight_mode'>
+): boolean {
+  const mode = style.highlight_mode || 'active_word';
+  if (mode === 'disabled') return false;
+  if (mode === 'static') return Boolean(word.is_highlighted);
+  const isWordActive = currentTime >= word.start && currentTime <= word.end;
+  return Boolean(word.is_highlighted) || isWordActive;
+}
+
+export function escapeRegExp(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+export function toLocalDateTimeInputValue(date: Date = new Date(Date.now() + 60 * 60 * 1000)): string {
+  const pad = (n: number) => (n < 10 ? `0${n}` : `${n}`);
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}

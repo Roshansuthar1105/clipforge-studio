@@ -161,44 +161,52 @@ def _run_ffmpeg_once(
     err_thread.start()
 
     last_report = 0.0
-    if progress_callback and proc.stdout:
-        for line in proc.stdout:
-            if cancel_event and cancel_event.is_set():
-                proc.terminate()
-                try:
-                    proc.wait(timeout=3)
-                except Exception:
-                    proc.kill()
-                raise RuntimeError("Job cancelled by user")
+    try:
+        if progress_callback and proc.stdout:
+            for line in proc.stdout:
+                if cancel_event and cancel_event.is_set():
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=3)
+                    except Exception:
+                        proc.kill()
+                    raise RuntimeError("Job cancelled by user")
 
-            line = line.strip()
-            if line.startswith(("out_time_us=", "out_time_ms=")):
+                line = line.strip()
+                if line.startswith(("out_time_us=", "out_time_ms=")):
+                    try:
+                        out_us = int(line.split("=", 1)[1])
+                        current_sec = out_us / 1_000_000.0
+                        now = time.time()
+                        if now - last_report >= 0.25 or (total_duration > 0 and current_sec >= total_duration):
+                            last_report = now
+                            eff_total = total_duration if total_duration > 0 else max(current_sec + 1.0, 1.0)
+                            progress_callback(min(current_sec, eff_total), eff_total)
+                    except Exception:
+                        pass
+                elif line == "progress=end" and total_duration > 0:
+                    progress_callback(total_duration, total_duration)
+        else:
+            while proc.poll() is None:
+                if cancel_event and cancel_event.is_set():
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=3)
+                    except Exception:
+                        proc.kill()
+                    raise RuntimeError("Job cancelled by user")
+                time.sleep(0.2)
+
+        returncode = proc.wait()
+        return returncode, "".join(stderr_lines).strip()
+    finally:
+        for stream in (proc.stdout, proc.stderr):
+            if stream:
                 try:
-                    out_us = int(line.split("=", 1)[1])
-                    current_sec = out_us / 1_000_000.0
-                    now = time.time()
-                    if now - last_report >= 0.25 or (total_duration > 0 and current_sec >= total_duration):
-                        last_report = now
-                        eff_total = total_duration if total_duration > 0 else max(current_sec + 1.0, 1.0)
-                        progress_callback(min(current_sec, eff_total), eff_total)
+                    stream.close()
                 except Exception:
                     pass
-            elif line == "progress=end" and total_duration > 0:
-                progress_callback(total_duration, total_duration)
-    else:
-        while proc.poll() is None:
-            if cancel_event and cancel_event.is_set():
-                proc.terminate()
-                try:
-                    proc.wait(timeout=3)
-                except Exception:
-                    proc.kill()
-                raise RuntimeError("Job cancelled by user")
-            time.sleep(0.2)
-
-    returncode = proc.wait()
-    err_thread.join(timeout=2)
-    return returncode, "".join(stderr_lines).strip()
+        err_thread.join(timeout=2)
 
 
 def run_ffmpeg_with_fallback(

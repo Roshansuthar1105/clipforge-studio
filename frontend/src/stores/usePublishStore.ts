@@ -2,6 +2,15 @@ import { create } from 'zustand';
 import { apiClient, showToast } from '../api/client';
 import { useAccountsStore } from './useAccountsStore';
 import type { PublishTargetStatus } from '../types';
+import { cleanBaseClipTitle, sortClipsByPart } from '../utils/clipUtils';
+
+let activePublishPollTimer: ReturnType<typeof setInterval> | null = null;
+function clearPublishPollTimer() {
+  if (activePublishPollTimer !== null) {
+    clearInterval(activePublishPollTimer);
+    activePublishPollTimer = null;
+  }
+}
 
 export interface PublishItem {
   name: string;
@@ -55,27 +64,9 @@ export const usePublishStore = create<PublishState>((set, get) => ({
   batchStageMsg: '',
 
   openPublishModal: (rawClips) => {
-    // Sort incoming clips ascending by part number (Part 1, Part 2, ... Part 18)
-    const extractPart = (name: string): number => {
-      const m = name.match(/(?:part[_\s\-]*|viral[_\s\-]*#?|[_\s\-])(\d+)(?:\.mp4)?$/i)
-        || name.match(/(\d+)(?:\.mp4)?$/i);
-      return m ? parseInt(m[1], 10) : 999999;
-    };
-    const clips = [...rawClips].sort((a, b) => {
-      const diff = extractPart(a.name) - extractPart(b.name);
-      if (diff !== 0) return diff;
-      return a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
-    });
-
+    const clips = sortClipsByPart(rawClips);
     const first = clips[0];
-    let cleanBaseTitle = '';
-    if (first) {
-      let s = first.name.replace(/\.[^/.]+$/, '').replace(/_/g, ' ');
-      s = s.replace(/[\s\-_]+(?:part|viral)[\s\-_]*\d*$/i, '');
-      s = s.replace(/[\s\-_]+\d+$/, '');
-      cleanBaseTitle = s.replace(/\s+/g, ' ').trim();
-    }
-    const initialTitle = cleanBaseTitle || (first ? first.name.replace(/\.[^/.]+$/, '').replace(/_/g, ' ') : '');
+    const initialTitle = first ? cleanBaseClipTitle(first.name) : '';
     set({
       modalOpen: true,
       clips,
@@ -94,15 +85,18 @@ export const usePublishStore = create<PublishState>((set, get) => ({
 
   closePublishModal: () => set({ modalOpen: false }),
 
-  dismissPublishJob: () => set({
-    activeJobId: null,
-    activeBatchId: null,
-    activeClipName: null,
-    isPublishing: false,
-    overallProgress: 0,
-    currentClipProgress: 0,
-    batchStageMsg: '',
-  }),
+  dismissPublishJob: () => {
+    clearPublishPollTimer();
+    set({
+      activeJobId: null,
+      activeBatchId: null,
+      activeClipName: null,
+      isPublishing: false,
+      overallProgress: 0,
+      currentClipProgress: 0,
+      batchStageMsg: '',
+    });
+  },
 
   toggleAccountSelection: (accountId) => {
     set((state) => {
@@ -134,16 +128,7 @@ export const usePublishStore = create<PublishState>((set, get) => ({
     }
 
     // Ensure clips are strictly sorted ascending by part number (Part 1 to Part N)
-    const extractPart = (name: string): number => {
-      const m = name.match(/(?:part[_\s\-]*|viral[_\s\-]*#?|[_\s\-])(\d+)(?:\.mp4)?$/i)
-        || name.match(/(\d+)(?:\.mp4)?$/i);
-      return m ? parseInt(m[1], 10) : 999999;
-    };
-    const clips = [...rawClips].sort((a, b) => {
-      const diff = extractPart(a.name) - extractPart(b.name);
-      if (diff !== 0) return diff;
-      return a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
-    });
+    const clips = sortClipsByPart(rawClips);
 
     set({ isPublishing: true, overallProgress: 5 });
     try {
@@ -175,7 +160,8 @@ export const usePublishStore = create<PublishState>((set, get) => ({
         const jobId = res.job_id;
         set({ activeJobId: jobId, activeClipName: clip.name });
 
-        const poll = setInterval(async () => {
+        clearPublishPollTimer();
+        activePublishPollTimer = setInterval(async () => {
           try {
             const statusData = await apiClient.getPublishJobStatus(jobId);
             if (statusData && Array.isArray(statusData.targets)) {
@@ -191,7 +177,7 @@ export const usePublishStore = create<PublishState>((set, get) => ({
                 statusData.status === 'partial' ||
                 statusData.all_done)
             ) {
-              clearInterval(poll);
+              clearPublishPollTimer();
               set({ isPublishing: false, overallProgress: 100 });
               showToast(
                 statusData.status === 'completed'
@@ -230,7 +216,8 @@ export const usePublishStore = create<PublishState>((set, get) => ({
         });
         showToast(`Sequential batch publish dispatched for ${clips.length} clips!`, 'success');
 
-        const pollBatch = setInterval(async () => {
+        clearPublishPollTimer();
+        activePublishPollTimer = setInterval(async () => {
           try {
             const batch = await apiClient.getBatchPublishJobStatus(batchId);
             if (batch) {
@@ -248,12 +235,12 @@ export const usePublishStore = create<PublishState>((set, get) => ({
               });
 
               if (batch.status === 'completed' || batch.all_done) {
-                clearInterval(pollBatch);
+                clearPublishPollTimer();
                 set({ isPublishing: false, overallProgress: 100 });
                 showToast(`Successfully published all ${clips.length} clips!`, 'success');
                 window.dispatchEvent(new CustomEvent('clipforge:refresh-library'));
               } else if (batch.status === 'paused_on_failure') {
-                clearInterval(pollBatch);
+                clearPublishPollTimer();
                 set({ isPublishing: false });
                 showToast(batch.error_message || 'Batch publication paused on failure', 'error');
               }

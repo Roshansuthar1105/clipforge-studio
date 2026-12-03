@@ -1,4 +1,4 @@
-import React, { useEffect } from 'react';
+import React, { useEffect, useMemo } from 'react';
 import {
   Film,
   Folder,
@@ -13,15 +13,14 @@ import {
   HardDrive,
   Sparkles,
   Scissors,
-  Layers,
   CheckSquare,
   Square,
   Search,
-  ExternalLink,
   Clock,
   Check,
 } from 'lucide-react';
 import { useLibraryStore } from '../../stores/useLibraryStore';
+import { sortClipsByPart } from '../../utils/clipUtils';
 
 interface LibraryViewProps {
   onOpenPhonePlayer: (url: string, name: string) => void;
@@ -67,31 +66,37 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
     const handleRefresh = () => loadLibraryData();
     window.addEventListener('clipforge:refresh-library', handleRefresh);
     return () => window.removeEventListener('clipforge:refresh-library', handleRefresh);
-  }, []);
+  }, [loadLibraryData]);
 
-  const selectedClipsArray = clips
-    .filter((c) => selectedClips.has(c.id || c.name))
-    .sort((a, b) => {
-      const numA = typeof a.part_number === 'number' ? a.part_number : 999999;
-      const numB = typeof b.part_number === 'number' ? b.part_number : 999999;
-      if (numA !== numB) return numA - numB;
-      return a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
-    });
+  const selectedClipsArray = useMemo(
+    () => sortClipsByPart(clips.filter((c) => selectedClips.has(c.id || c.name))),
+    [clips, selectedClips]
+  );
+
+  const normalizedQuery = searchQuery.trim().toLowerCase();
 
   // Filter groups or downloads based on search query
-  const filteredGroups = groupedClips
-    .map((g) => ({
-      ...g,
-      clips: g.clips.filter((c) =>
-        searchQuery ? c.name.toLowerCase().includes(searchQuery.toLowerCase()) : true
-      ),
-    }))
-    .filter((g) => g.clips.length > 0 || !searchQuery);
+  const filteredGroups = useMemo(
+    () =>
+      groupedClips
+        .map((g) => ({
+          ...g,
+          clips: g.clips.filter((c) =>
+            normalizedQuery ? c.name.toLowerCase().includes(normalizedQuery) : true
+          ),
+        }))
+        .filter((g) => g.clips.length > 0 || !normalizedQuery),
+    [groupedClips, normalizedQuery]
+  );
 
-  const filteredDownloads = downloads.filter((d) => {
-    const title = d.title || d.clean_title || d.filename || d.name || '';
-    return searchQuery ? title.toLowerCase().includes(searchQuery.toLowerCase()) : true;
-  });
+  const filteredDownloads = useMemo(
+    () =>
+      downloads.filter((d) => {
+        const title = d.title || d.clean_title || d.filename || d.name || '';
+        return normalizedQuery ? title.toLowerCase().includes(normalizedQuery) : true;
+      }),
+    [downloads, normalizedQuery]
+  );
 
   return (
     <div className="space-y-6 animate-in fade-in pb-12">

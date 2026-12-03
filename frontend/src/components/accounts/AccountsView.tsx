@@ -10,7 +10,6 @@ import {
   Key,
   BookOpen,
   Zap,
-  ShieldCheck,
   Cookie,
 } from 'lucide-react';
 import { useAccountsStore } from '../../stores/useAccountsStore';
@@ -69,7 +68,7 @@ export const AccountsView: React.FC<AccountsViewProps> = ({ onOpenGuidePage }) =
 
   useEffect(() => {
     loadAccounts();
-  }, []);
+  }, [loadAccounts]);
 
   return (
     <div className="space-y-6 animate-in fade-in pb-12">

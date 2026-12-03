@@ -10,12 +10,14 @@ import re
 import json
 import logging
 import subprocess
+import threading
 import urllib.parse
 from pathlib import Path
 from typing import Optional, Any, Dict, List
 
 import db
 from config import get_settings
+from services.media_utils import find_file_in_dir
 
 logger = logging.getLogger("clipforge.transcription")
 
@@ -26,6 +28,9 @@ CLIPS_DIR = BASE_DIR / "clips"
 TRANSCRIPTS_DIR.mkdir(parents=True, exist_ok=True)
 CLIPS_DIR.mkdir(parents=True, exist_ok=True)
 
+_groq_clients: Dict[tuple[str, float, int], Any] = {}
+_groq_clients_lock = threading.Lock()
+
 
 def get_groq_api_key() -> str:
     """Retrieve Groq API key from settings or environment."""
@@ -34,6 +39,23 @@ def get_groq_api_key() -> str:
         settings = get_settings()
         key = getattr(settings, "groq_api_key", "").strip()
     return key
+
+
+def get_groq_client(timeout: float = 45.0, max_retries: int = 2):
+    """Return a cached Groq SDK client to reuse HTTP/TLS connection pools."""
+    api_key = get_groq_api_key()
+    if not api_key:
+        raise ValueError(
+            "GROQ_API_KEY is not set. Please add GROQ_API_KEY to your .env file to enable transcription."
+        )
+    cache_key = (api_key, timeout, max_retries)
+    with _groq_clients_lock:
+        client = _groq_clients.get(cache_key)
+        if client is None:
+            from groq import Groq
+            client = Groq(api_key=api_key, timeout=timeout, max_retries=max_retries)
+            _groq_clients[cache_key] = client
+        return client
 
 
 def _safe_float(val: Any, default: float = 0.0) -> float:
@@ -370,15 +392,7 @@ def transcribe_video_with_groq(
             else:
                 logger.info("Cached transcript for %s has prompt hallucinations; re-transcribing...", video_id)
 
-    api_key = get_groq_api_key()
-    if not api_key:
-        raise ValueError(
-            "GROQ_API_KEY is not set. Please add GROQ_API_KEY to your .env file to enable transcription."
-        )
-
-    from groq import Groq
-    # Give a generous 300s timeout with retries to prevent connection timeouts on long videos
-    client = Groq(api_key=api_key, timeout=300.0, max_retries=3)
+    client = get_groq_client(timeout=300.0, max_retries=3)
 
     temp_audio = TRANSCRIPTS_DIR / f"{video_id}_temp.mp3"
     try:
@@ -528,12 +542,7 @@ def translate_video_to_english_with_groq(video_path: Path, video_id: Optional[st
         logger.info("Found cached English transcript for video_id: %s", en_video_id)
         return cached
 
-    api_key = get_groq_api_key()
-    if not api_key:
-        raise ValueError("GROQ_API_KEY is not set.")
-
-    from groq import Groq
-    client = Groq(api_key=api_key, timeout=45.0, max_retries=1)
+    client = get_groq_client(timeout=45.0, max_retries=1)
 
     temp_audio = TRANSCRIPTS_DIR / f"{video_id}_temp_en.mp3"
     try:
@@ -586,12 +595,7 @@ def translate_video_to_english_with_groq(video_path: Path, video_id: Optional[st
 
 def translate_clip_to_english_with_groq(clip_path: Path) -> List[Dict[str, Any]]:
     """Translate a single clip's audio directly into pure English cues using Groq Whisper."""
-    api_key = get_groq_api_key()
-    if not api_key:
-        raise ValueError("GROQ_API_KEY is not set.")
-
-    from groq import Groq
-    client = Groq(api_key=api_key, timeout=45.0, max_retries=1)
+    client = get_groq_client(timeout=45.0, max_retries=1)
 
     temp_audio = clip_path.with_name(f"{clip_path.stem}_temp_en.mp3")
     try:
@@ -659,8 +663,7 @@ def convert_text_to_hinglish_batch(texts: List[str], batch_size: int = 25) -> Li
         logger.warning("GROQ_API_KEY is not set for Hinglish conversion.")
         return texts
 
-    from groq import Groq
-    client = Groq(api_key=api_key, timeout=45.0, max_retries=2)
+    client = get_groq_client(timeout=45.0, max_retries=2)
 
     system_prompt = (
         "You are a strict Hinglish transliteration engine.\n"
@@ -702,7 +705,7 @@ def convert_text_to_hinglish_batch(texts: List[str], batch_size: int = 25) -> Li
                         {"role": "user", "content": user_msg}
                     ],
                     temperature=0.0,
-                    max_tokens=800
+                    max_tokens=2048
                 )
 
                 raw = res.choices[0].message.content.strip()
@@ -930,16 +933,46 @@ def slice_transcript_for_clip(
 
 
 def _find_clip_path(clip_name: str) -> Optional[Path]:
-    """Helper to locate a clip file anywhere under CLIPS_DIR."""
-    unquoted = urllib.parse.unquote(clip_name).replace("\\", "/").strip("/")
-    direct = CLIPS_DIR / unquoted
-    if direct.is_file():
-        return direct
-    safe_name = Path(unquoted).name
-    for p in CLIPS_DIR.rglob("*"):
-        if p.is_file() and (p.name == safe_name or p.name == clip_name):
-            return p
-    return None
+    """Helper to locate a clip file safely anywhere under CLIPS_DIR."""
+    return find_file_in_dir(CLIPS_DIR, clip_name)
+
+
+def _update_clip_caption_metadata(clip_file: Path, cues: List[Dict[str, Any]], styles: Dict[str, Any]) -> None:
+    """Update clip metadata caption without creating a circular import into routers."""
+    try:
+        full_caption = " ".join(c.get("text", "").strip() for c in cues if c.get("text", "").strip())
+        clean_cap = clean_hallucinated_text(full_caption)
+        clean_cap = re.sub(r"\[([^\]]+)\]", r"\1", clean_cap)
+        clean_cap = re.sub(r"\*([^\*]+)\*", r"\1", clean_cap).strip()
+
+        meta_path = clip_file.with_name(f"{clip_file.name}.meta.json")
+        if not meta_path.exists():
+            meta_path = clip_file.with_name(f"{clip_file.stem}.meta.json")
+
+        meta: Dict[str, Any] = {}
+        if meta_path.exists():
+            try:
+                with open(meta_path, "r", encoding="utf-8") as f:
+                    meta = json.load(f)
+            except Exception:
+                meta = {}
+
+        meta["caption"] = clean_cap
+        meta["description"] = clean_cap
+        meta["has_subtitles"] = True
+        if styles:
+            meta["styles"] = styles
+
+        with open(meta_path, "w", encoding="utf-8") as f:
+            json.dump(meta, f, ensure_ascii=False, indent=2)
+
+        if db.is_db_connected():
+            try:
+                db.db_save_clip_metadata(clip_file.name, meta)
+            except Exception:
+                pass
+    except Exception:
+        pass
 
 
 def get_clip_subtitles(clip_name: str) -> Dict[str, Any]:
@@ -999,12 +1032,7 @@ def get_clip_subtitles(clip_name: str) -> Dict[str, Any]:
                         saved["cues"] = cues
                         save_clip_subtitles(clip_name, saved)
                         if clip_file:
-                            try:
-                                full_caption = " ".join([c.get("text", "").strip() for c in cues if c.get("text", "").strip()])
-                                from routers.subtitles_router import update_clip_metadata_caption
-                                update_clip_metadata_caption(clip_file, full_caption, saved.get("styles", {}))
-                            except Exception:
-                                pass
+                            _update_clip_caption_metadata(clip_file, cues, saved.get("styles", {}))
 
                     # By default convert any saved Hindi Devanagari cues to Hinglish
                     if any(has_devanagari_characters(c.get("text", "")) for c in cues):
@@ -1014,12 +1042,7 @@ def get_clip_subtitles(clip_name: str) -> Dict[str, Any]:
                         save_clip_subtitles(clip_name, saved)
 
                         if clip_file:
-                            try:
-                                full_caption = " ".join([c.get("text", "").strip() for c in cues if c.get("text", "").strip()])
-                                from routers.subtitles_router import update_clip_metadata_caption
-                                update_clip_metadata_caption(clip_file, full_caption, saved.get("styles", {}))
-                            except Exception:
-                                pass
+                            _update_clip_caption_metadata(clip_file, cues, saved.get("styles", {}))
                     for c in cues:
                         if not c.get("words") and c.get("text"):
                             c["words"] = synthesize_word_timestamps(

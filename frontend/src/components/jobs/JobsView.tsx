@@ -13,12 +13,7 @@ import {
   CheckCircle2,
   AlertTriangle,
   Loader2,
-  Share2,
-  Sparkles,
-  ArrowUpRight,
-  Filter,
   Eye,
-  Flame,
 } from 'lucide-react';
 import { useJobsStore } from '../../stores/useJobsStore';
 import { useScheduleStore } from '../../stores/useScheduleStore';
@@ -69,18 +64,20 @@ export const JobsView: React.FC = () => {
   const [selectedHistoryRecord, setSelectedHistoryRecord] = useState<PublishRecord | null>(null);
   const [selectedScheduledPost, setSelectedScheduledPost] = useState<ScheduledPost | null>(null);
   const [isDetailsModalOpen, setIsDetailsModalOpen] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
   useEffect(() => {
     loadJobsList();
     loadPublishHistory();
     loadScheduledPosts();
 
-    // Poller for scheduled posts so counts and statuses stay fresh
+    // Poller for scheduled posts so counts and countdowns stay fresh
     const timer = setInterval(() => {
       loadScheduledPosts();
+      setNowMs(Date.now());
     }, 10000);
     return () => clearInterval(timer);
-  }, []);
+  }, [loadJobsList, loadPublishHistory, loadScheduledPosts]);
 
   const filteredJobs = jobsList.filter((j) => {
     if (activeJobFilter === 'running')
@@ -108,7 +105,7 @@ export const JobsView: React.FC = () => {
   const formatScheduledCountdown = (isoString: string) => {
     try {
       const target = new Date(isoString).getTime();
-      const diffMs = target - Date.now();
+      const diffMs = target - nowMs;
 
       if (diffMs <= 0) {
         return 'Due now (auto-publishing...)';

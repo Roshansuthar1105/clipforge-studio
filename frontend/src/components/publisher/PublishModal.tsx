@@ -2,8 +2,6 @@ import React, { useState } from 'react';
 import {
   X,
   Share2,
-  CheckSquare,
-  Square,
   ExternalLink,
   Loader2,
   Calendar,
@@ -16,6 +14,7 @@ import { useAccountsStore } from '../../stores/useAccountsStore';
 import { useScheduleStore } from '../../stores/useScheduleStore';
 import { showToast } from '../../api/client';
 import { useLockBodyScroll } from '../../hooks/useLockBodyScroll';
+import { toLocalDateTimeInputValue } from '../../utils/clipUtils';
 
 export const PublishModal: React.FC = () => {
   const {
@@ -49,14 +48,7 @@ export const PublishModal: React.FC = () => {
   // Mode: 'now' vs 'schedule'
   const [publishMode, setPublishMode] = useState<'now' | 'schedule'>('now');
 
-  // Default scheduled time to 1 hour from now
-  const getDefaultScheduledTime = () => {
-    const d = new Date(Date.now() + 60 * 60 * 1000);
-    const pad = (n: number) => (n < 10 ? '0' + n : n);
-    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
-  };
-
-  const [scheduledDateTime, setScheduledDateTime] = useState<string>(getDefaultScheduledTime());
+  const [scheduledDateTime, setScheduledDateTime] = useState<string>(() => toLocalDateTimeInputValue());
   const [isScheduling, setIsScheduling] = useState(false);
 
   if (!modalOpen) return null;

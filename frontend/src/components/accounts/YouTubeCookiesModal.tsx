@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { X, Cookie, CheckCircle2, AlertTriangle, Upload, RefreshCw, Info, ExternalLink } from 'lucide-react';
+import { X, Cookie, CheckCircle2, AlertTriangle, Upload, RefreshCw, Info } from 'lucide-react';
 import { apiClient, showToast } from '../../api/client';
 
 interface YouTubeCookiesModalProps {
@@ -26,9 +26,25 @@ export const YouTubeCookiesModal: React.FC<YouTubeCookiesModalProps> = ({ isOpen
   };
 
   useEffect(() => {
-    if (isOpen) {
-      fetchStatus();
-    }
+    if (!isOpen) return;
+    let active = true;
+    Promise.resolve().then(() => {
+      if (active) setLoading(true);
+    });
+    apiClient
+      .getYoutubeCookiesStatus()
+      .then((res) => {
+        if (active) setStatus(res);
+      })
+      .catch(() => {
+        if (active) setStatus(null);
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
   }, [isOpen]);
 
   const handleSave = async () => {

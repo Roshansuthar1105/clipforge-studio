@@ -16,6 +16,11 @@ from typing import Optional, Any, Dict, List, Callable
 
 from services.transcription_service import synthesize_word_timestamps
 from services.ffmpeg_utils import build_video_encoder_args, run_ffmpeg_with_fallback
+from services.media_utils import (
+    create_safe_temp_ass_path,
+    escape_filter_path,
+    get_video_duration_cached,
+)
 
 logger = logging.getLogger("clipforge.subtitles")
 
@@ -33,6 +38,103 @@ def hex_to_ass_color(hex_str: str, alpha: int = 0) -> str:
         r, g, b = hex_str[0:2], hex_str[2:4], hex_str[4:6]
         return f"&H{alpha:02X}{b}{g}{r}&"
     return f"&H{alpha:02X}FFFFFF&"
+
+
+def _resolve_text_transform(style: Optional[Dict[str, Any]]) -> str:
+    """Resolve text casing transform from explicit text_transform or boolean uppercase flag."""
+    if not style:
+        return "uppercase"
+    explicit = style.get("text_transform")
+    if explicit is not None and str(explicit).strip():
+        return str(explicit).strip().lower()
+    if "uppercase" in style:
+        return "uppercase" if bool(style.get("uppercase")) else "none"
+    return "uppercase"
+
+
+def _apply_text_transform(text: str, text_transform: str) -> str:
+    """Apply casing transform ('uppercase', 'title', or 'none') cleanly."""
+    if not text:
+        return ""
+    if text_transform == "uppercase":
+        return text.upper()
+    if text_transform == "title":
+        return re.sub(r"[A-Za-z]+('[A-Za-z]+)?", lambda mo: mo.group(0).capitalize(), text)
+    return text
+
+
+def _strip_highlight_token(token: str) -> tuple[str, bool]:
+    """Strip inline [bracket] or *asterisk* markup from a token, returning (clean_token, was_marked)."""
+    had_bracket = "[" in token and "]" in token
+    had_asterisk = token.startswith("*") and token.endswith("*") and len(token) > 2
+    cleaned = token.replace("[", "").replace("]", "").replace("*", "").strip()
+    return cleaned, (had_bracket or had_asterisk)
+
+
+def _format_ass_word_line(
+    tokens: List[str],
+    highlighted_flags: List[bool],
+    highlight_color: str,
+    primary_color: str,
+) -> str:
+    """Render tokens with ASS inline color overrides for any highlighted word indices."""
+    parts = [
+        f"{{\\c{highlight_color}}}{tok}{{\\c{primary_color}}}" if is_hl else tok
+        for tok, is_hl in zip(tokens, highlighted_flags)
+    ]
+    return " ".join(parts).replace("\n", " ").replace("\\N", " ")
+
+
+def _extract_cue_words(
+    cue: Dict[str, Any],
+    text_transform: str,
+) -> tuple[List[str], List[Dict[str, Any]], List[bool]]:
+    """
+    Build synchronized (transformed_tokens, word_timings, manual_highlight_flags) for a cue.
+    Preserves manual per-word highlights, cue-level highlights, [bracket]/*asterisk* markup,
+    and edited cue.text changes even when word counts match stale cue.words entries.
+    """
+    cue_start = float(cue.get("start", 0.0))
+    cue_end = float(cue.get("end", 0.0))
+    raw_text = str(cue.get("text", "")).strip()
+    raw_tokens = [t for t in raw_text.split() if t]
+
+    clean_tokens: List[str] = []
+    markup_flags: List[bool] = []
+    for tok in raw_tokens:
+        cleaned, marked = _strip_highlight_token(tok)
+        if cleaned:
+            clean_tokens.append(cleaned)
+            markup_flags.append(marked)
+
+    if not clean_tokens:
+        return [], [], []
+
+    clean_sentence = " ".join(clean_tokens)
+    existing_words = cue.get("words") or []
+    if len(existing_words) == len(clean_tokens):
+        words = existing_words
+    else:
+        words = synthesize_word_timestamps(clean_sentence, cue_start, cue_end)
+
+    cue_highlighted = bool(cue.get("highlighted") or cue.get("is_highlighted"))
+    hl_words_set = {str(w).strip().lower() for w in (cue.get("highlight_words") or []) if w}
+
+    transformed_tokens: List[str] = []
+    manual_flags: List[bool] = []
+    for idx, tok in enumerate(clean_tokens):
+        word_entry = words[idx] if idx < len(words) else {}
+        word_flag = bool(word_entry.get("is_highlighted"))
+        is_manual = (
+            cue_highlighted
+            or word_flag
+            or markup_flags[idx]
+            or (tok.lower() in hl_words_set)
+        )
+        transformed_tokens.append(_apply_text_transform(tok, text_transform))
+        manual_flags.append(is_manual)
+
+    return transformed_tokens, words, manual_flags
 
 
 def process_highlight_markup(
@@ -53,10 +155,7 @@ def process_highlight_markup(
     if not text:
         return ""
 
-    if text_transform == "uppercase":
-        text = text.upper()
-    elif text_transform == "title":
-        text = re.sub(r"[A-Za-z]+('[A-Za-z]+)?", lambda mo: mo.group(0).capitalize(), text)
+    text = _apply_text_transform(text, text_transform)
 
     if cue_highlighted:
         clean = text.replace("[", "").replace("]", "").replace("*", "")
@@ -122,7 +221,7 @@ def _generate_ass_header(
     outline_color = hex_to_ass_color(style.get("outline_color") or "#000000")
     outline_width = float(style.get("outline_width", 0.5))
     shadow_depth = float(style.get("shadow_depth", 1.5))
-    text_transform = style.get("text_transform", "uppercase")
+    text_transform = _resolve_text_transform(style)
     box_style = style.get("box_style", "none")  # none, box, pill, banner
     box_opacity = float(style.get("box_opacity", 0.65))
 
@@ -293,48 +392,24 @@ def build_active_word_ass_content(
     for cue in cues:
         cue_start = float(cue.get("start", 0.0))
         cue_end = float(cue.get("end", 0.0))
-        raw_text = str(cue.get("text", "")).strip()
-        if not raw_text or cue_end <= cue_start:
+        if cue_end <= cue_start:
             continue
 
-        # Clean any legacy markup brackets for word tracking
-        clean_text = raw_text.replace("[", "").replace("]", "").replace("*", "")
-        tokens = [t for t in clean_text.split() if t]
-        if not tokens:
+        transformed_tokens, words, manual_flags = _extract_cue_words(cue, text_transform)
+        if not transformed_tokens or not words:
             continue
 
-        # Retrieve or synthesize word timestamps
-        words = cue.get("words") or []
-        if not words or len(words) != len(tokens):
-            words = synthesize_word_timestamps(clean_text, cue_start, cue_end)
-
-        if not words:
-            continue
-
-        # Format each word token according to text_transform
-        transformed_tokens: List[str] = []
-        for idx, w in enumerate(words):
-            raw_w = str(w.get("word", "")).replace("[", "").replace("]", "").replace("*", "").strip()
-            if not raw_w and idx < len(tokens):
-                raw_w = tokens[idx]
-            if text_transform == "uppercase":
-                transformed_tokens.append(raw_w.upper())
-            elif text_transform == "title":
-                transformed_tokens.append(re.sub(r"[A-Za-z]+('[A-Za-z]+)?", lambda mo: mo.group(0).capitalize(), raw_w))
-            else:
-                transformed_tokens.append(raw_w)
-
-        num_words = len(words)
+        num_words = len(transformed_tokens)
         first_word_start = float(words[0].get("start", cue_start))
 
-        # 1. If there is a silence gap before the first word, display full line in primary_color
+        # 1. If there is a silence gap before the first word, render line with manual highlights preserved
         if cue_start < first_word_start - 0.05:
-            full_base = " ".join(transformed_tokens)
+            base_line = _format_ass_word_line(transformed_tokens, manual_flags, highlight_color, primary_color)
             events.append(
-                f"Dialogue: 0,{format_ass_timestamp(cue_start)},{format_ass_timestamp(first_word_start)},Default,,0,0,0,,{full_base}"
+                f"Dialogue: 0,{format_ass_timestamp(cue_start)},{format_ass_timestamp(first_word_start)},Default,,0,0,0,,{base_line}"
             )
 
-        # 2. Emit a micro-event for each active spoken word
+        # 2. Emit a micro-event for each active spoken word (preserving manual word highlights too)
         for i in range(num_words):
             w_cur = words[i]
             w_start = float(w_cur.get("start", cue_start))
@@ -352,16 +427,8 @@ def build_active_word_ass_content(
             if ev_end <= ev_start:
                 continue
 
-            # Build line text: active word wrapped in highlight color tag, rest in primary color
-            line_parts = []
-            for j in range(num_words):
-                w_str = transformed_tokens[j]
-                if j == i:
-                    line_parts.append(f"{{\\c{highlight_color}}}{w_str}{{\\c{primary_color}}}")
-                else:
-                    line_parts.append(w_str)
-
-            line_str = " ".join(line_parts).replace("\n", " ").replace("\\N", " ")
+            active_flags = [manual_flags[j] or (j == i) for j in range(num_words)]
+            line_str = _format_ass_word_line(transformed_tokens, active_flags, highlight_color, primary_color)
             events.append(
                 f"Dialogue: 0,{format_ass_timestamp(ev_start)},{format_ass_timestamp(ev_end)},Default,,0,0,0,,{line_str}"
             )
@@ -413,19 +480,20 @@ def build_ass_content(
         if highlight_mode == "disabled":
             # Strip highlight brackets for clean plain subtitles
             clean_text = raw_text.replace("[", "").replace("]", "").replace("*", "")
-            if text_transform == "uppercase":
-                clean_text = clean_text.upper()
-            elif text_transform == "title":
-                clean_text = re.sub(r"[A-Za-z]+('[A-Za-z]+)?", lambda mo: mo.group(0).capitalize(), clean_text)
+            clean_text = _apply_text_transform(clean_text, text_transform)
         else:
-            clean_text = process_highlight_markup(
-                raw_text,
-                highlight_color_ass=highlight_color,
-                primary_color_ass=primary_color,
-                text_transform=text_transform,
-                highlight_words=cue.get("highlight_words"),
-                cue_highlighted=bool(cue.get("highlighted")),
-            )
+            transformed_tokens, _, manual_flags = _extract_cue_words(cue, text_transform)
+            if transformed_tokens and any(manual_flags):
+                clean_text = _format_ass_word_line(transformed_tokens, manual_flags, highlight_color, primary_color)
+            else:
+                clean_text = process_highlight_markup(
+                    raw_text,
+                    highlight_color_ass=highlight_color,
+                    primary_color_ass=primary_color,
+                    text_transform=text_transform,
+                    highlight_words=cue.get("highlight_words"),
+                    cue_highlighted=bool(cue.get("highlighted") or cue.get("is_highlighted")),
+                )
 
         clean_text = clean_text.replace("\n", " ").replace("\\N", " ")
         events.append(f"Dialogue: 0,{start_str},{end_str},Default,,0,0,0,,{clean_text}")
@@ -455,19 +523,8 @@ def build_srt_content(cues: List[Dict[str, Any]], text_transform: str = "none") 
 
 
 def probe_video_duration(video_path: Path) -> float:
-    """Get video duration in seconds using ffprobe."""
-    try:
-        cmd = [
-            "ffprobe",
-            "-v", "error",
-            "-show_entries", "format=duration",
-            "-of", "default=noprint_wrappers=1:nokey=1",
-            str(video_path),
-        ]
-        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True)
-        return float(res.stdout.strip())
-    except Exception:
-        return 0.0
+    """Get video duration in seconds using cached ffprobe."""
+    return get_video_duration_cached(video_path)
 
 
 def burn_subtitles_to_clip(
@@ -487,14 +544,13 @@ def burn_subtitles_to_clip(
 
     total_duration = probe_video_duration(input_video)
 
-    ass_path = output_video.with_name(f"{output_video.stem}.{threading.get_ident()}.temp.ass")
+    ass_path = create_safe_temp_ass_path()
     try:
         ass_content = build_ass_content(cues, style=style, overlays=overlays)
         with open(ass_path, "w", encoding="utf-8") as f:
             f.write(ass_content)
 
-        # Escape path for FFmpeg filter syntax
-        escaped_ass = str(ass_path).replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
+        escaped_ass = escape_filter_path(ass_path)
 
         def _build_burn_cmd(encoder: str) -> list[str]:
             return [

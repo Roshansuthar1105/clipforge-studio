@@ -132,16 +132,43 @@ export const useAccountsStore = create<AccountsState>((set, get) => ({
       `width=${width},height=${height},top=${top},left=${left},scrollbars=yes`
     );
 
+    let cleanupTimer: ReturnType<typeof setInterval> | null = null;
+
+    const cleanup = () => {
+      window.removeEventListener('message', onMessage);
+      if (cleanupTimer !== null) {
+        clearInterval(cleanupTimer);
+        cleanupTimer = null;
+      }
+    };
+
     // Listen for auth completion message from popup
     const onMessage = (e: MessageEvent) => {
+      if (
+        e.origin &&
+        e.origin !== window.location.origin &&
+        !e.origin.startsWith('http://localhost:') &&
+        !e.origin.startsWith('http://127.0.0.1:')
+      ) {
+        return;
+      }
       if (e.data && (e.data.type === 'OAUTH_AUTH_SUCCESS' || e.data.type === 'account_connected')) {
-        showToast(`${platform.toUpperCase()} connected successfully!`, 'success');
-        window.removeEventListener('message', onMessage);
-        get().loadAccounts();
+        cleanup();
+        if (e.data.success === false) {
+          showToast(e.data.error || `Failed to connect ${platform}`, 'error');
+        } else {
+          showToast(`${platform.toUpperCase()} connected successfully!`, 'success');
+          get().loadAccounts();
+        }
         if (popup && !popup.closed) popup.close();
       }
     };
 
     window.addEventListener('message', onMessage);
+    cleanupTimer = setInterval(() => {
+      if (!popup || popup.closed) {
+        cleanup();
+      }
+    }, 1000);
   },
 }));

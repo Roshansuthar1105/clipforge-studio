@@ -17,17 +17,12 @@ from pydantic import BaseModel, Field
 
 import yt_dlp
 from services.ytdlp_utils import get_yt_dlp_options, clean_ytdlp_error
+from services.media_utils import VIDEO_EXTENSIONS, extract_video_id, find_file_in_dir
 from services.viral_moment_service import (
     detect_viral_moments_for_video,
-    detect_viral_moments_with_ai,
-    fallback_heuristic_viral_detection,
     BASE_DIR,
 )
-from services.transcription_service import (
-    get_stored_transcript,
-    transcribe_video_with_groq,
-    get_groq_api_key,
-)
+from services.transcription_service import get_groq_api_key
 
 logger = logging.getLogger("clipforge.viral_router")
 router = APIRouter(prefix="/api/viral-moments", tags=["viral-moments"])
@@ -42,52 +37,19 @@ class ViralDetectRequest(BaseModel):
     max_moments: int = Field(default=5, ge=1, le=15)
     min_duration: float = Field(default=25.0, ge=15.0, le=90.0)
     max_duration: float = Field(default=75.0, ge=30.0, le=180.0)
-
-
-def _extract_video_id(url_or_filename: str) -> Optional[str]:
-    """Helper to extract YouTube video ID from URL or filename."""
-    if not url_or_filename:
-        return None
-    s = url_or_filename.strip()
-
-    # 1. Bracket or suffix ID from filename: e.g. "Title [rBHpA9lXcS0].mp4" or "Title_rBHpA9lXcS0.mp4"
-    bracket_match = re.search(r"\[([a-zA-Z0-9_-]{11})\]", s)
-    if bracket_match:
-        return bracket_match.group(1)
-    suffix_match = re.search(r"_([a-zA-Z0-9_-]{11})(?:\.[a-zA-Z0-9]+)?$", s)
-    if suffix_match:
-        return suffix_match.group(1)
-
-    # 2. Standard URL parsing
-    parsed = urllib.parse.urlparse(s)
-    host = (parsed.hostname or "").lower()
-    if host in ("youtu.be", "www.youtu.be"):
-        vid = parsed.path.lstrip("/").split("/")[0].split("?")[0]
-        return vid if len(vid) == 11 else None
-    if "/shorts/" in parsed.path:
-        vid = parsed.path.split("/shorts/")[1].split("/")[0].split("?")[0]
-        return vid if len(vid) == 11 else None
-    qs = urllib.parse.parse_qs(parsed.query)
-    vids = qs.get("v", [])
-    if vids:
-        vid = vids[0]
-        return vid if len(vid) == 11 else None
-    return None
+    force_refresh: bool = False
 
 
 def _find_source_in_downloads(target_name_or_id: str) -> Optional[Path]:
-    """Find video file in DOWNLOAD_DIR matching filename or video_id."""
-    clean = urllib.parse.unquote(target_name_or_id).replace("\\", "/").strip("/")
-    safe_name = Path(clean).name
-    # Direct check
-    direct = DOWNLOAD_DIR / clean
-    if direct.is_file():
-        return direct
-
+    """Find video file safely in DOWNLOAD_DIR matching filename or video_id."""
+    found = find_file_in_dir(DOWNLOAD_DIR, target_name_or_id, allowed_extensions=VIDEO_EXTENSIONS)
+    if found:
+        return found
+    if not DOWNLOAD_DIR.exists():
+        return None
     for f in DOWNLOAD_DIR.glob("**/*.*"):
-        if f.is_file() and f.suffix.lower() in (".mp4", ".mkv", ".webm", ".mov"):
-            if f.name == safe_name or target_name_or_id in f.name:
-                return f
+        if f.is_file() and f.suffix.lower() in VIDEO_EXTENSIONS and target_name_or_id in f.name:
+            return f
     return None
 
 
@@ -123,12 +85,12 @@ def detect_viral_moments_endpoint(payload: ViralDetectRequest):
                 status_code=404,
                 detail=f"Source file '{payload.source_file}' not found in downloads."
             )
-        video_id = _extract_video_id(target_video.name) or target_video.stem
+        video_id = extract_video_id(target_video.name) or target_video.stem
         video_title = target_video.stem
 
     # 2. Or resolve URL
     elif payload.url and payload.url.strip():
-        video_id = _extract_video_id(payload.url)
+        video_id = extract_video_id(payload.url)
         if video_id:
             target_video = _find_source_in_downloads(video_id)
 
@@ -192,7 +154,10 @@ def detect_viral_moments_endpoint(payload: ViralDetectRequest):
         data = detect_viral_moments_for_video(
             video_path=target_video,
             video_id=video_id,
-            max_moments=payload.max_moments
+            max_moments=payload.max_moments,
+            min_duration=payload.min_duration,
+            max_duration=payload.max_duration,
+            force_refresh=payload.force_refresh,
         )
 
         data["video_title"] = video_title

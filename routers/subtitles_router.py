@@ -52,6 +52,14 @@ from services.ffmpeg_utils import (
     get_max_encode_workers,
     run_ffmpeg_with_fallback,
 )
+from services.media_utils import (
+    VIDEO_EXTENSIONS,
+    ensure_clip_thumbnail,
+    extract_part_number,
+    find_file_in_dir,
+    is_ignored_clip_filename,
+    resolve_safe_subpath,
+)
 
 logger = logging.getLogger("clipforge.subtitles_router")
 router = APIRouter(tags=["subtitles"])
@@ -72,15 +80,31 @@ def _save_subtitle_job(job_doc: Dict[str, Any], force_disk: bool = False) -> Non
         _subtitle_jobs[job_id] = dict(job_doc)
         now = time.time()
         is_terminal = job_doc.get("status") in ("completed", "error", "failed")
-        if force_disk or is_terminal or (now - _sub_last_disk_flush.get(job_id, 0.0) >= 2.0):
+        should_flush = force_disk or is_terminal or (now - _sub_last_disk_flush.get(job_id, 0.0) >= 2.0)
+        if should_flush:
             _sub_last_disk_flush[job_id] = now
-            try:
-                from storage import read_json, write_json
-                all_jobs = read_json(SUBTITLE_JOBS_FILE, {})
-                all_jobs[job_id] = _subtitle_jobs[job_id]
-                write_json(SUBTITLE_JOBS_FILE, all_jobs)
-            except Exception:
-                pass
+            snapshot = dict(_subtitle_jobs[job_id])
+        else:
+            snapshot = None
+
+    if snapshot is not None:
+        try:
+            from storage import update_json
+            update_json(SUBTITLE_JOBS_FILE, lambda d: d.__setitem__(job_id, snapshot), {})
+        except Exception:
+            pass
+
+
+def _update_subtitle_job(job_id: str, force_disk: bool = False, **fields: Any) -> Optional[Dict[str, Any]]:
+    """Atomically update fields on a subtitle job and return a snapshot."""
+    with _sub_lock:
+        job = _subtitle_jobs.get(job_id)
+        if not job:
+            return None
+        job.update(fields)
+        snapshot = dict(job)
+    _save_subtitle_job(snapshot, force_disk=force_disk)
+    return snapshot
 
 
 def _get_subtitle_job(job_id: str) -> Optional[Dict[str, Any]]:
@@ -94,11 +118,51 @@ def _get_subtitle_job(job_id: str) -> Optional[Dict[str, Any]]:
         job = all_jobs.get(job_id)
         if job:
             with _sub_lock:
-                _subtitle_jobs[job_id] = job
-            return job
+                _subtitle_jobs[job_id] = dict(job)
+            return dict(job)
     except Exception:
         pass
     return None
+
+
+def _normalize_subtitle_styles(raw_styles: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Normalize legacy/frontend subtitle style keys into a consistent dictionary."""
+    styles = dict(raw_styles or {})
+    styles.setdefault("highlight_mode", "active_word")
+    styles.setdefault("words_per_screen", 3)
+    styles.setdefault("text_color", styles.get("primary_color", "#FFFFFF"))
+    styles.setdefault("primary_color", styles.get("text_color", "#FFFFFF"))
+    styles.setdefault("font_name", styles.get("font_family", "Arial Black"))
+    styles.setdefault("font_family", styles.get("font_name", "Arial Black"))
+    styles.setdefault("outline_width", 0.5)
+    styles.setdefault("font_size", 48)
+    styles.setdefault("shadow_depth", 1.5)
+    styles.setdefault("highlight_color", "#FACC15")
+    if "uppercase" in styles:
+        is_upper = bool(styles["uppercase"])
+        explicit_tf = str(styles.get("text_transform") or "").lower()
+        if explicit_tf != "title":
+            styles["text_transform"] = "uppercase" if is_upper else "none"
+        styles["uppercase"] = styles["text_transform"] == "uppercase"
+    elif "text_transform" in styles and styles["text_transform"] is not None:
+        tf = str(styles["text_transform"]).strip().lower() or "uppercase"
+        styles["text_transform"] = tf
+        styles["uppercase"] = (tf == "uppercase")
+    else:
+        styles["uppercase"] = True
+        styles["text_transform"] = "uppercase"
+    styles.setdefault("position_percent", int(round((1.0 - float(styles.get("margin_v", 320)) / 1920) * 100)))
+    styles.setdefault("margin_v", int(round(1920 * (1.0 - float(styles.get("position_percent", 83)) / 100.0))))
+    return styles
+
+
+def _resolve_clip_or_404(clip_name: str) -> tuple[str, Path]:
+    """Resolve *clip_name* safely within CLIPS_DIR or raise 404."""
+    unquoted = urllib.parse.unquote(clip_name).replace("\\", "/").strip("/")
+    found = _find_clip_path(unquoted)
+    if found and found.is_file():
+        return unquoted, found
+    raise HTTPException(status_code=404, detail=f"Clip '{unquoted}' not found.")
 
 
 # ------------------------------------------------------------------ #
@@ -196,18 +260,19 @@ def get_or_create_clean_clip(clip_path: Path) -> Path:
         except Exception:
             pass
 
-    has_subtitles = bool(meta.get("has_subtitles")) or "_subtitled" in clip_path.stem
+    # Only re-slice from source when subtitles were actually burned into the video
+    is_already_burned = bool(meta.get("subtitles_burned")) or "_subtitled" in clip_path.stem
     source_file = meta.get("source_file")
     source_video_id = meta.get("source_video_id")
     clip_start = float(meta.get("clip_start", 0.0))
     clip_end = float(meta.get("clip_end", 0.0))
 
-    if has_subtitles and clip_end > clip_start:
+    if is_already_burned and clip_end > clip_start:
         # Try to locate the source video in DOWNLOAD_DIR
-        found_source = None
-        for cand in DOWNLOAD_DIR.rglob("*.*"):
-            if cand.suffix.lower() in (".mp4", ".mkv", ".webm", ".mov"):
-                if (source_file and cand.name == source_file) or (source_video_id and source_video_id in cand.name):
+        found_source = find_file_in_dir(DOWNLOAD_DIR, source_file, allowed_extensions=VIDEO_EXTENSIONS) if source_file else None
+        if not found_source and source_video_id and DOWNLOAD_DIR.exists():
+            for cand in DOWNLOAD_DIR.rglob("*.*"):
+                if cand.suffix.lower() in VIDEO_EXTENSIONS and source_video_id in cand.name:
                     found_source = cand
                     break
 
@@ -256,30 +321,15 @@ def get_or_create_clean_clip(clip_path: Path) -> Path:
 
 def refresh_clip_thumbnail(clip_path: Path) -> None:
     """Regenerate 9:16 thumbnail with newly burned subtitles."""
-    try:
-        thumb = clip_path.with_name(f"{clip_path.stem}.thumb.jpg")
-        if thumb.exists():
-            thumb.unlink(missing_ok=True)
-        cmd = [
-            "ffmpeg", "-y", "-ss", "00:00:01", "-i", str(clip_path),
-            "-vframes", "1",
-            "-vf", "scale=180:320:force_original_aspect_ratio=decrease,pad=180:320:(ow-iw)/2:(oh-ih)/2:black",
-            "-q:v", "3", str(thumb)
-        ]
-        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=12)
-        if not thumb.exists() or thumb.stat().st_size == 0:
-            cmd_fallback = [
-                "ffmpeg", "-y", "-ss", "00:00:00", "-i", str(clip_path),
-                "-vframes", "1",
-                "-vf", "scale=180:320:force_original_aspect_ratio=decrease,pad=180:320:(ow-iw)/2:(oh-ih)/2:black",
-                "-q:v", "3", str(thumb)
-            ]
-            subprocess.run(cmd_fallback, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=12)
-    except Exception as exc:
-        logger.warning("Could not refresh thumbnail for %s: %s", clip_path.name, exc)
+    ensure_clip_thumbnail(clip_path, force=True)
 
 
-def update_clip_metadata_caption(clip_path: Path, full_caption: str, styles: Optional[Dict[str, Any]] = None) -> None:
+def update_clip_metadata_caption(
+    clip_path: Path,
+    full_caption: str,
+    styles: Optional[Dict[str, Any]] = None,
+    burned: Optional[bool] = None,
+) -> None:
     """Update clip metadata JSON with full caption/description for publish and previews."""
     try:
         meta_path = clip_path.with_name(f"{clip_path.name}.meta.json")
@@ -298,6 +348,8 @@ def update_clip_metadata_caption(clip_path: Path, full_caption: str, styles: Opt
         meta["caption"] = clean_cap
         meta["description"] = clean_cap
         meta["has_subtitles"] = True
+        if burned is not None:
+            meta["subtitles_burned"] = burned
         if styles:
             meta["styles"] = styles
 
@@ -424,17 +476,7 @@ def get_subtitles_for_clip(clip_name: str):
             except Exception:
                 pass
 
-    styles = subtitles.get("styles") or subtitles.get("style") or {}
-    styles.setdefault("text_color", styles.get("primary_color", "#FFFFFF"))
-    styles.setdefault("primary_color", styles.get("text_color", "#FFFFFF"))
-    styles.setdefault("font_name", styles.get("font_family", "Arial Black"))
-    styles.setdefault("font_family", styles.get("font_name", "Arial Black"))
-    styles.setdefault("outline_width", 0.5)
-    styles.setdefault("font_size", 48)
-    styles.setdefault("shadow_depth", 1.5)
-    styles.setdefault("highlight_color", "#FACC15")
-    styles.setdefault("position_percent", int(round((1.0 - float(styles.get("margin_v", 320)) / 1920) * 100)))
-    styles.setdefault("margin_v", int(round(1920 * (1.0 - float(styles.get("position_percent", 83)) / 100.0))))
+    styles = _normalize_subtitle_styles(subtitles.get("styles") or subtitles.get("style"))
 
     subtitles["style"] = styles
     subtitles["styles"] = styles
@@ -445,19 +487,7 @@ def get_subtitles_for_clip(clip_name: str):
 def save_subtitles_for_clip(clip_name: str, payload: SubtitleSaveRequest):
     """Save user-edited subtitle cues and styling for a clip."""
     unquoted = urllib.parse.unquote(clip_name)
-    styles = payload.styles or payload.style or {}
-    styles.setdefault("highlight_mode", "active_word")
-    styles.setdefault("words_per_screen", 3)
-    styles.setdefault("text_color", styles.get("primary_color", "#FFFFFF"))
-    styles.setdefault("primary_color", styles.get("text_color", "#FFFFFF"))
-    styles.setdefault("font_name", styles.get("font_family", "Arial Black"))
-    styles.setdefault("font_family", styles.get("font_name", "Arial Black"))
-    styles.setdefault("outline_width", 0.5)
-    styles.setdefault("font_size", 48)
-    styles.setdefault("shadow_depth", 1.5)
-    styles.setdefault("highlight_color", "#FACC15")
-    styles.setdefault("position_percent", int(round((1.0 - float(styles.get("margin_v", 320)) / 1920) * 100)))
-    styles.setdefault("margin_v", int(round(1920 * (1.0 - float(styles.get("position_percent", 83)) / 100.0))))
+    styles = _normalize_subtitle_styles(payload.styles or payload.style)
     text_transform = styles.get("text_transform", "none")
 
     # Automatically convert any Hindi Devanagari text to Hinglish by default
@@ -494,14 +524,7 @@ def auto_sync_clip_subtitles_endpoint(clip_name: str, payload: SubtitleAutoSyncR
     Slices words into 2-4 word visual bites (CapCut / Alex Hormozi style)
     with millisecond accuracy for active spoken word tracking.
     """
-    unquoted = urllib.parse.unquote(clip_name).replace("\\", "/").strip("/")
-    input_clip = CLIPS_DIR / unquoted
-    if not input_clip.exists() or not input_clip.is_file():
-        found = _find_clip_path(unquoted)
-        if found and found.is_file():
-            input_clip = found
-        else:
-            raise HTTPException(status_code=404, detail=f"Clip '{unquoted}' not found.")
+    unquoted, input_clip = _resolve_clip_or_404(clip_name)
 
     max_w = payload.max_words if payload.max_words is not None else (payload.words_per_screen or 3)
     hl_mode = payload.highlight_mode or "active_word"
@@ -583,14 +606,7 @@ def translate_clip_subtitles_endpoint(
       Zero Devanagari characters. Retains the authentic spoken reel words & phrases.
     - mode="english": Translates meaning into pure English words using Groq Whisper.
     """
-    unquoted = urllib.parse.unquote(clip_name).replace("\\", "/").strip("/")
-    input_clip = CLIPS_DIR / unquoted
-    if not input_clip.exists() or not input_clip.is_file():
-        found = _find_clip_path(unquoted)
-        if found and found.is_file():
-            input_clip = found
-        else:
-            raise HTTPException(status_code=404, detail=f"Clip '{unquoted}' not found.")
+    unquoted, input_clip = _resolve_clip_or_404(clip_name)
 
     meta_path = input_clip.with_name(f"{input_clip.name}.meta.json")
     if not meta_path.exists():
@@ -740,31 +756,12 @@ def burn_subtitles_for_clip_endpoint(clip_name: str, payload: SubtitleBurnReques
     Saves the text as shown in preview for the captions section,
     and replaces the existing clip with the current configurations.
     """
-    unquoted = urllib.parse.unquote(clip_name).replace("\\", "/").strip("/")
-    input_clip = CLIPS_DIR / unquoted
-    if not input_clip.exists() or not input_clip.is_file():
-        found = _find_clip_path(unquoted)
-        if found and found.is_file():
-            input_clip = found
-        else:
-            raise HTTPException(status_code=404, detail=f"Clip '{unquoted}' not found.")
+    unquoted, input_clip = _resolve_clip_or_404(clip_name)
 
     if not payload.cues and not payload.overlays:
         raise HTTPException(status_code=400, detail="Cannot burn empty subtitle cues or overlays.")
 
-    styles = payload.styles or payload.style or {}
-    styles.setdefault("highlight_mode", "active_word")
-    styles.setdefault("words_per_screen", 3)
-    styles.setdefault("text_color", styles.get("primary_color", "#FFFFFF"))
-    styles.setdefault("primary_color", styles.get("text_color", "#FFFFFF"))
-    styles.setdefault("font_name", styles.get("font_family", "Arial Black"))
-    styles.setdefault("font_family", styles.get("font_name", "Arial Black"))
-    styles.setdefault("outline_width", 0.5)
-    styles.setdefault("font_size", 48)
-    styles.setdefault("shadow_depth", 1.5)
-    styles.setdefault("highlight_color", "#FACC15")
-    styles.setdefault("position_percent", int(round((1.0 - float(styles.get("margin_v", 320)) / 1920) * 100)))
-    styles.setdefault("margin_v", int(round(1920 * (1.0 - float(styles.get("position_percent", 83)) / 100.0))))
+    styles = _normalize_subtitle_styles(payload.styles or payload.style)
     text_transform = styles.get("text_transform", "none")
 
     # Automatically convert any Hindi Devanagari cues to Hinglish before burning
@@ -772,22 +769,16 @@ def burn_subtitles_for_clip_endpoint(clip_name: str, payload: SubtitleBurnReques
         logger.info("Devanagari detected in burn request for %s; auto-converting to Hinglish", unquoted)
         payload.cues = convert_cues_to_hinglish(payload.cues)
 
-    # 1. Apply preview text transform to all cues so the saved captions match the preview
-    if payload.cues:
-        for cue in payload.cues:
-            raw_text = cue.get("text", "")
-            if raw_text:
-                cue["text"] = apply_text_transform(raw_text, text_transform)
-
-    # 2. Save latest edits with transformed cue text and overlays
+    # 1. Save latest edits and style config without irreversibly uppercasing user text
     save_clip_subtitles(unquoted, {
         "cues": payload.cues or [],
         "styles": styles,
         "overlays": payload.overlays or []
     })
 
-    # 3. Save full caption to clip metadata for captions section & publishing
-    full_caption = " ".join([c.get("text", "").strip() for c in (payload.cues or []) if c.get("text", "").strip()])
+    # 2. Compute caption preview text (respecting configured transform)
+    raw_caption = " ".join([c.get("text", "").strip() for c in (payload.cues or []) if c.get("text", "").strip()])
+    full_caption = apply_text_transform(raw_caption, text_transform)
     update_clip_metadata_caption(input_clip, full_caption, styles)
 
     # Output file
@@ -820,15 +811,15 @@ def burn_subtitles_for_clip_endpoint(clip_name: str, payload: SubtitleBurnReques
                 sub_pct = min(1.0, p_sec / max(t_sec, 1.0))
                 c_pct = int(sub_pct * 100)
                 insider = f"Mounting subtitles to {input_clip.name}: {int(p_sec)}s/{int(t_sec)}s ({c_pct}%)"
-                c_job = _get_subtitle_job(job_id)
-                if c_job:
-                    c_job["progress"] = c_pct
-                    c_job["current_clip_progress"] = c_pct
-                    c_job["current_clip_seconds"] = round(p_sec, 1)
-                    c_job["current_clip_total_seconds"] = round(t_sec, 1)
-                    c_job["message"] = insider
-                    c_job["stage_msg"] = insider
-                    _save_subtitle_job(c_job)
+                _update_subtitle_job(
+                    job_id,
+                    progress=c_pct,
+                    current_clip_progress=c_pct,
+                    current_clip_seconds=round(p_sec, 1),
+                    current_clip_total_seconds=round(t_sec, 1),
+                    message=insider,
+                    stage_msg=insider,
+                )
 
             clean_source = get_or_create_clean_clip(input_clip)
             burn_subtitles_to_clip(
@@ -844,37 +835,43 @@ def burn_subtitles_for_clip_endpoint(clip_name: str, payload: SubtitleBurnReques
                 safe_replace_file(output_clip, input_clip)
                 cleanup_subtitled_duplicates(input_clip)
                 refresh_clip_thumbnail(input_clip)
-                final_name = input_clip.name
+                update_clip_metadata_caption(input_clip, full_caption, styles, burned=True)
+                final_path = input_clip
             else:
                 refresh_clip_thumbnail(output_clip)
-                final_name = output_clip.name
+                update_clip_metadata_caption(output_clip, full_caption, styles, burned=True)
+                final_path = output_clip
 
-            encoded_name = urllib.parse.quote(final_name)
-            c_job = _get_subtitle_job(job_id)
-            if c_job:
-                c_job["status"] = "completed"
-                c_job["progress"] = 100
-                c_job["current_clip_progress"] = 100
-                c_job["processed_clips"] = 1
-                c_job["filename"] = final_name
-                c_job["url"] = f"/media/clips/{encoded_name}"
-                c_job["caption"] = full_caption
-                c_job["message"] = f"Subtitles burned into {final_name} successfully!"
-                c_job["stage_msg"] = f"Subtitles burned into {final_name} successfully!"
-                _save_subtitle_job(c_job)
+            final_name = final_path.name
+            rel_final = str(final_path.relative_to(CLIPS_DIR)).replace("\\", "/")
+            encoded_rel = urllib.parse.quote(rel_final)
+            _update_subtitle_job(
+                job_id,
+                force_disk=True,
+                status="completed",
+                progress=100,
+                current_clip_progress=100,
+                processed_clips=1,
+                filename=final_name,
+                url=f"/media/clips/{encoded_rel}",
+                caption=full_caption,
+                message=f"Subtitles burned into {final_name} successfully!",
+                stage_msg=f"Subtitles burned into {final_name} successfully!",
+            )
         except Exception as exc:
             if output_clip.exists():
                 try:
                     output_clip.unlink(missing_ok=True)
                 except Exception:
                     pass
-            c_job = _get_subtitle_job(job_id)
-            if c_job:
-                c_job["status"] = "error"
-                c_job["error"] = str(exc)
-                c_job["message"] = f"Burning failed: {exc}"
-                c_job["stage_msg"] = f"Burning failed: {exc}"
-                _save_subtitle_job(c_job)
+            _update_subtitle_job(
+                job_id,
+                force_disk=True,
+                status="error",
+                error=str(exc),
+                message=f"Burning failed: {exc}",
+                stage_msg=f"Burning failed: {exc}",
+            )
 
     threading.Thread(target=_run_single_burn, daemon=True).start()
 
@@ -1007,16 +1004,11 @@ def _process_group_subtitle_job(
                 except Exception as h_err:
                     logger.warning("Hinglish cue conversion failed for %s: %s", clip_file.name, h_err)
 
-            merged_styles = {**(sub_data.get("styles") or {}), **styles}
+            merged_styles = _normalize_subtitle_styles({**(sub_data.get("styles") or {}), **styles})
             merged_hl = merged_styles.get("highlight_mode", "active_word")
             if cues and merged_hl in ("active_word", "voice_synced"):
                 max_w = int(merged_styles.get("words_per_screen", 3))
                 cues = create_voice_synced_word_chunks(cues, max_words=max_w)
-
-            for cue in cues:
-                raw_text = cue.get("text", "")
-                if raw_text:
-                    cue["text"] = apply_text_transform(raw_text, text_transform)
 
             save_clip_subtitles(rel_clip_path, {
                 "cues": cues,
@@ -1024,8 +1016,8 @@ def _process_group_subtitle_job(
                 "overlays": overlays or []
             })
 
-            full_caption = " ".join([c.get("text", "").strip() for c in cues if c.get("text", "").strip()])
-            update_clip_metadata_caption(clip_file, full_caption, merged_styles)
+            raw_group_caption = " ".join([c.get("text", "").strip() for c in cues if c.get("text", "").strip()])
+            full_caption = apply_text_transform(raw_group_caption, merged_styles.get("text_transform", text_transform))
 
             temp_output = clip_file.with_name(f"{clip_file.stem}_temp_burn.mp4")
 
@@ -1040,35 +1032,42 @@ def _process_group_subtitle_job(
                     f"Mounting subtitles ({done_count}/{total} done, rendering {clip_file.name}): "
                     f"{int(p_sec)}s/{int(t_sec)}s ({c_pct}%) • Overall {overall_p}%"
                 )
-                c_job = _get_subtitle_job(job_id)
-                if c_job:
-                    c_job["progress"] = min(99, max(1, overall_p))
-                    c_job["current_clip_progress"] = c_pct
-                    c_job["current_clip_index"] = min(total, done_count + 1)
-                    c_job["total_clips"] = total
-                    c_job["current_clip"] = clip_file.name
-                    c_job["current_clip_seconds"] = round(p_sec, 1)
-                    c_job["current_clip_total_seconds"] = round(t_sec, 1)
-                    c_job["message"] = insider
-                    c_job["stage_msg"] = insider
-                    _save_subtitle_job(c_job)
+                _update_subtitle_job(
+                    job_id,
+                    progress=min(99, max(1, overall_p)),
+                    current_clip_progress=c_pct,
+                    current_clip_index=min(total, done_count + 1),
+                    total_clips=total,
+                    current_clip=clip_file.name,
+                    current_clip_seconds=round(p_sec, 1),
+                    current_clip_total_seconds=round(t_sec, 1),
+                    message=insider,
+                    stage_msg=insider,
+                )
 
             clean_source = get_or_create_clean_clip(clip_file)
-            burn_subtitles_to_clip(
-                input_video=clean_source,
-                output_video=temp_output,
-                cues=cues,
-                style=merged_styles,
-                overlays=overlays,
-                progress_callback=_on_group_clip_progress,
-            )
+            try:
+                burn_subtitles_to_clip(
+                    input_video=clean_source,
+                    output_video=temp_output,
+                    cues=cues,
+                    style=merged_styles,
+                    overlays=overlays,
+                    progress_callback=_on_group_clip_progress,
+                )
 
-            if replace_original:
-                safe_replace_file(temp_output, clip_file)
-                cleanup_subtitled_duplicates(clip_file)
-                refresh_clip_thumbnail(clip_file)
-            else:
-                refresh_clip_thumbnail(temp_output)
+                if replace_original:
+                    safe_replace_file(temp_output, clip_file)
+                    cleanup_subtitled_duplicates(clip_file)
+                    refresh_clip_thumbnail(clip_file)
+                    update_clip_metadata_caption(clip_file, full_caption, merged_styles, burned=True)
+                else:
+                    refresh_clip_thumbnail(temp_output)
+                    update_clip_metadata_caption(temp_output, full_caption, merged_styles, burned=True)
+            except Exception:
+                if temp_output.exists():
+                    temp_output.unlink(missing_ok=True)
+                raise
 
             with progress_lock:
                 clip_fractions[idx] = 1.0
@@ -1087,17 +1086,17 @@ def _process_group_subtitle_job(
             overall_p = int((sum(clip_fractions) / max(total, 1)) * 100)
             current_results = [r for r in results_slots if r is not None]
 
-        current_job = _get_subtitle_job(job_id)
-        if current_job:
-            current_job["processed_clips"] = ok_count
-            current_job["progress"] = min(99 if done_count < total else 100, overall_p)
-            current_job["current_clip_progress"] = 100 if done_count == total else current_job.get("current_clip_progress", 0)
-            current_job["current_clip_index"] = done_count
-            current_job["total_clips"] = total
-            current_job["results"] = current_results
-            current_job["stage_msg"] = f"Mounted subtitles to {done_count} of {total} reels"
-            current_job["message"] = f"Mounted subtitles to {done_count} of {total} reels"
-            _save_subtitle_job(current_job)
+        _update_subtitle_job(
+            job_id,
+            processed_clips=ok_count,
+            progress=min(99 if done_count < total else 100, overall_p),
+            current_clip_index=done_count,
+            total_clips=total,
+            results=current_results,
+            stage_msg=f"Mounted subtitles to {done_count} of {total} reels",
+            message=f"Mounted subtitles to {done_count} of {total} reels",
+            **({"current_clip_progress": 100} if done_count == total else {}),
+        )
 
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
         futures = [pool.submit(_process_single_group_clip, idx, clip_file) for idx, clip_file in enumerate(clips)]
@@ -1107,18 +1106,18 @@ def _process_group_subtitle_job(
     processed = sum(1 for r in results_slots if r and r.get("status") == "success")
     results = [r for r in results_slots if r is not None]
 
-    current_job = _get_subtitle_job(job_id)
-    if current_job:
-        current_job["status"] = "completed"
-        current_job["processed_clips"] = processed
-        current_job["results"] = results
-        current_job["progress"] = 100
-        current_job["current_clip_progress"] = 100
-        current_job["message"] = (
-            f"Successfully mounted subtitles to {processed} of {total} reels in '{target_folder.name}'!"
-        )
-        current_job["stage_msg"] = current_job["message"]
-        _save_subtitle_job(current_job, force_disk=True)
+    done_msg = f"Successfully mounted subtitles to {processed} of {total} reels in '{target_folder.name}'!"
+    _update_subtitle_job(
+        job_id,
+        force_disk=True,
+        status="completed",
+        processed_clips=processed,
+        results=results,
+        progress=100,
+        current_clip_progress=100,
+        message=done_msg,
+        stage_msg=done_msg,
+    )
 
 
 @router.post("/groups/{folder_path:path}/subtitles/burn")
@@ -1129,37 +1128,27 @@ def burn_subtitles_for_group_endpoint(folder_path: str, payload: GroupSubtitleBu
     Runs as a tracked background job.
     """
     unquoted = urllib.parse.unquote(folder_path).replace("\\", "/").strip("/")
-    target_folder = CLIPS_DIR / unquoted
-    if not target_folder.exists() or not target_folder.is_dir():
-        # Search by folder name
-        safe_name = Path(unquoted).name
-        for p in CLIPS_DIR.rglob("*"):
-            if p.is_dir() and (p.name == safe_name or str(p.relative_to(CLIPS_DIR)).replace("\\", "/") == unquoted):
-                target_folder = p
-                break
+    target_folder = resolve_safe_subpath(CLIPS_DIR, unquoted)
+    if not target_folder or not target_folder.is_dir():
+        safe_target_name = Path(unquoted).name
+        target_folder = None
+        if safe_target_name and safe_target_name not in (".", ".."):
+            for p in CLIPS_DIR.rglob("*"):
+                if p.is_dir() and (p.name == safe_target_name or str(p.relative_to(CLIPS_DIR)).replace("\\", "/") == unquoted):
+                    target_folder = p
+                    break
 
-    if not target_folder.exists() or not target_folder.is_dir():
+    if not target_folder or not target_folder.exists() or not target_folder.is_dir():
         raise HTTPException(status_code=404, detail=f"Group folder '{unquoted}' not found.")
 
     # Find all clips in folder
     all_files = [
         f for f in target_folder.glob("*.mp4")
-        if not f.name.endswith("_temp_burn.mp4")
-        and not f.name.endswith(".raw.mp4")
-        and not f.name.endswith("_raw.mp4")
+        if not is_ignored_clip_filename(f.name)
         and not (f.name.endswith("_subtitled.mp4") and f.with_name(f"{f.stem.replace('_subtitled', '')}.mp4").exists())
     ]
 
-    def _sort_key(p: Path):
-        m = (
-            re.search(r"part[_\s\-]*(\d+)", p.stem, re.IGNORECASE)
-            or re.search(r"viral[_\s\-]*#?(\d+)", p.stem, re.IGNORECASE)
-            or re.search(r"[_\s\-](\d+)$", p.stem)
-            or re.search(r"(\d+)$", p.stem)
-        )
-        return (0, int(m.group(1)), p.name) if m else (1, 0, p.name)
-
-    clips = sorted(all_files, key=_sort_key)
+    clips = sorted(all_files, key=lambda p: extract_part_number(p.name))
     if not clips:
         raise HTTPException(status_code=400, detail=f"No video clips found in '{target_folder.name}'.")
 

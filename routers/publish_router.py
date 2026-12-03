@@ -11,7 +11,7 @@ from publisher.jobs import (
     get_batch_publish_job_status,
     retry_batch_publish_job,
 )
-from publisher.history import get_publish_history, delete_publish_record
+from publisher.history import get_publish_history, delete_publish_record, clear_publish_history
 
 router = APIRouter(prefix="/publish", tags=["Publishing"])
 
@@ -97,8 +97,7 @@ def list_history():
 @router.delete("/history")
 def clear_all_history():
     """Clear all publish history records."""
-    from storage import save_history
-    save_history([])
+    clear_publish_history()
     return {"success": True, "message": "All publish history records cleared"}
 
 

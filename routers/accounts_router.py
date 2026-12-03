@@ -2,6 +2,8 @@
 routers/accounts_router.py — FastAPI endpoints for managing social media accounts.
 """
 
+import html
+import json
 from typing import Optional
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import HTMLResponse, RedirectResponse
@@ -27,8 +29,13 @@ router = APIRouter(prefix="/accounts", tags=["Accounts"])
 def _popup_callback_html(platform: str, success: bool, message: str = "") -> str:
     """HTML page returned on OAuth callback that communicates with the parent window and closes."""
     status_icon = "🎉" if success else "⚠️"
-    status_title = f"{platform.capitalize()} Connected!" if success else f"Connection Failed"
+    safe_platform = html.escape(str(platform))
+    status_title = f"{safe_platform.capitalize()} Connected!" if success else "Connection Failed"
     status_color = "#10b981" if success else "#ef4444"
+    safe_message_html = html.escape(message or "You can close this window now and return to ClipForge Studio.")
+    js_platform = json.dumps(str(platform)).replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
+    js_message = json.dumps(str(message or "")).replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
+    js_success = "true" if success else "false"
 
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -64,22 +71,22 @@ def _popup_callback_html(platform: str, success: bool, message: str = "") -> str
   <div class="card">
     <div class="icon">{status_icon}</div>
     <h2>{status_title}</h2>
-    <p>{message or "You can close this window now and return to ClipForge Studio."}</p>
+    <p>{safe_message_html}</p>
   </div>
   <script>
     try {{
       if (window.opener) {{
         window.opener.postMessage({{
           type: 'account_connected',
-          platform: '{platform}',
-          success: {'true' if success else 'false'},
-          error: '{message}'
+          platform: {js_platform},
+          success: {js_success},
+          error: {js_message}
         }}, '*');
         window.opener.postMessage({{
           type: 'OAUTH_AUTH_SUCCESS',
-          platform: '{platform}',
-          success: {'true' if success else 'false'},
-          error: '{message}'
+          platform: {js_platform},
+          success: {js_success},
+          error: {js_message}
         }}, '*');
         setTimeout(() => {{ window.close(); }}, 1500);
       }} else {{

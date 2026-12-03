@@ -1,48 +1,54 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState } from 'react';
 import { X, Calendar, Clock, Loader2, Check } from 'lucide-react';
 import { useScheduleStore } from '../../stores/useScheduleStore';
 import { useAccountsStore } from '../../stores/useAccountsStore';
 import { useLockBodyScroll } from '../../hooks/useLockBodyScroll';
+import type { Account, ScheduledPost } from '../../types';
+import { toLocalDateTimeInputValue } from '../../utils/clipUtils';
 
-export const EditScheduleModal: React.FC = () => {
-  const { isEditModalOpen, closeEditModal, editingPost, updateSchedule } = useScheduleStore();
-  const { accounts } = useAccountsStore();
+function formatInitialScheduledTime(isoTime?: string): string {
+  if (!isoTime) return '';
+  try {
+    const d = new Date(isoTime);
+    if (Number.isNaN(d.getTime())) return isoTime;
+    return toLocalDateTimeInputValue(d);
+  } catch {
+    return isoTime;
+  }
+}
 
-  useLockBodyScroll(isEditModalOpen);
-
-  const [scheduledTime, setScheduledTime] = useState('');
-  const [title, setTitle] = useState('');
-  const [caption, setCaption] = useState('');
-  const [privacy, setPrivacy] = useState('public');
-  const [selectedAccountIds, setSelectedAccountIds] = useState<Set<string>>(new Set());
-  const [isSaving, setIsSaving] = useState(false);
-
-  useEffect(() => {
-    if (editingPost) {
-      setTitle(editingPost.title || '');
-      setCaption(editingPost.caption || '');
-      setPrivacy(editingPost.privacy || 'public');
-
-      // Convert ISO to local datetime-local format "YYYY-MM-DDTHH:mm"
-      if (editingPost.scheduled_time) {
-        try {
-          const d = new Date(editingPost.scheduled_time);
-          const pad = (n: number) => (n < 10 ? '0' + n : n);
-          const localStr = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(
-            d.getHours()
-          )}:${pad(d.getMinutes())}`;
-          setScheduledTime(localStr);
-        } catch {
-          setScheduledTime(editingPost.scheduled_time);
-        }
-      }
-
-      const currentIds = new Set(editingPost.targets.map((t) => t.account_id));
-      setSelectedAccountIds(currentIds);
+interface EditScheduleModalContentProps {
+  editingPost: ScheduledPost;
+  accounts: Account[];
+  closeEditModal: () => void;
+  updateSchedule: (
+    id: string,
+    updates: {
+      scheduled_time?: string;
+      title?: string;
+      caption?: string;
+      privacy?: string;
+      targets?: { account_id: string; platform: string }[];
     }
-  }, [editingPost]);
+  ) => Promise<boolean>;
+}
 
-  if (!isEditModalOpen || !editingPost) return null;
+const EditScheduleModalContent: React.FC<EditScheduleModalContentProps> = ({
+  editingPost,
+  accounts,
+  closeEditModal,
+  updateSchedule,
+}) => {
+  const [scheduledTime, setScheduledTime] = useState(() =>
+    formatInitialScheduledTime(editingPost.scheduled_time)
+  );
+  const [title, setTitle] = useState(() => editingPost.title || '');
+  const [caption, setCaption] = useState(() => editingPost.caption || '');
+  const privacy = editingPost.privacy || 'public';
+  const [selectedAccountIds, setSelectedAccountIds] = useState<Set<string>>(
+    () => new Set(editingPost.targets.map((t) => t.account_id))
+  );
+  const [isSaving, setIsSaving] = useState(false);
 
   const toggleAccount = (accId: string) => {
     setSelectedAccountIds((prev) => {
@@ -220,5 +226,24 @@ export const EditScheduleModal: React.FC = () => {
         </form>
       </div>
     </div>
+  );
+};
+
+export const EditScheduleModal: React.FC = () => {
+  const { isEditModalOpen, closeEditModal, editingPost, updateSchedule } = useScheduleStore();
+  const { accounts } = useAccountsStore();
+
+  useLockBodyScroll(isEditModalOpen);
+
+  if (!isEditModalOpen || !editingPost) return null;
+
+  return (
+    <EditScheduleModalContent
+      key={editingPost.id}
+      editingPost={editingPost}
+      accounts={accounts}
+      closeEditModal={closeEditModal}
+      updateSchedule={updateSchedule}
+    />
   );
 };

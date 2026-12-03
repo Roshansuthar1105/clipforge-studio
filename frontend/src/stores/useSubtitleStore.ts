@@ -1,6 +1,15 @@
 import { create } from 'zustand';
 import type { SubtitleCue, SubtitleStyle, SubtitleWord, TextOverlayConfig } from '../types';
 import { apiClient, showToast } from '../api/client';
+import { escapeRegExp, normalizeSubtitleStyle, syncCueWords } from '../utils/clipUtils';
+
+let activeSubtitlePollTimer: ReturnType<typeof setInterval> | null = null;
+function clearSubtitlePollTimer() {
+  if (activeSubtitlePollTimer !== null) {
+    clearInterval(activeSubtitlePollTimer);
+    activeSubtitlePollTimer = null;
+  }
+}
 
 export const STYLE_PRESETS: Record<string, Partial<SubtitleStyle>> = {
   hormozi: {
@@ -65,13 +74,14 @@ export const STYLE_PRESETS: Record<string, Partial<SubtitleStyle>> = {
   },
 };
 
-const DEFAULT_STYLE: SubtitleStyle = {
+export const DEFAULT_STYLE: SubtitleStyle = {
   preset_name: 'hormozi',
   font_family: 'Arial Black',
   font_size: 48,
   text_color: '#FFFFFF',
   primary_color: '#FFFFFF',
   highlight_color: '#FACC15',
+  highlight_mode: 'active_word',
   outline_color: '#000000',
   outline_width: 0.5,
   shadow_depth: 1.5,
@@ -79,6 +89,7 @@ const DEFAULT_STYLE: SubtitleStyle = {
   position_percent: 83,
   position_y: 1594, // 83% of 1920
   uppercase: true,
+  text_transform: 'uppercase',
   words_per_screen: 3,
 };
 
@@ -213,14 +224,17 @@ export const useSubtitleStore = create<SubtitleState>((set, get) => ({
   activeSubtitleJobName: null,
   burnStageMsg: '',
 
-  dismissSubtitleJob: () => set({
-    activeSubtitleJobId: null,
-    activeSubtitleJobName: null,
-    isBurning: false,
-    burnProgress: 0,
-    currentClipProgress: 0,
-    burnStageMsg: '',
-  }),
+  dismissSubtitleJob: () => {
+    clearSubtitlePollTimer();
+    set({
+      activeSubtitleJobId: null,
+      activeSubtitleJobName: null,
+      isBurning: false,
+      burnProgress: 0,
+      currentClipProgress: 0,
+      burnStageMsg: '',
+    });
+  },
 
   openSubtitleStudio: async (clipName, clipUrl, groupOptions) => {
     try {
@@ -259,26 +273,7 @@ export const useSubtitleStore = create<SubtitleState>((set, get) => ({
       const loadedCues = data?.cues || [];
       const loadedCaption = data?.caption || loadedCues.map((c: any) => c.text).join(' ');
       const rawStyles: any = data?.styles || data?.style || {};
-      const normalizedStyle: SubtitleStyle = {
-        ...DEFAULT_STYLE,
-        ...rawStyles,
-        font_family: rawStyles.font_family || rawStyles.font_name || DEFAULT_STYLE.font_family,
-        font_size: typeof rawStyles.font_size === 'number' ? rawStyles.font_size : DEFAULT_STYLE.font_size,
-        text_color: rawStyles.text_color || rawStyles.primary_color || DEFAULT_STYLE.text_color,
-        primary_color: rawStyles.primary_color || rawStyles.text_color || DEFAULT_STYLE.primary_color,
-        highlight_color: rawStyles.highlight_color || DEFAULT_STYLE.highlight_color,
-        outline_color: rawStyles.outline_color || DEFAULT_STYLE.outline_color,
-        outline_width: typeof rawStyles.outline_width === 'number' ? rawStyles.outline_width : DEFAULT_STYLE.outline_width,
-        shadow_depth: typeof rawStyles.shadow_depth === 'number' ? rawStyles.shadow_depth : DEFAULT_STYLE.shadow_depth,
-        position_percent: typeof rawStyles.position_percent === 'number'
-          ? rawStyles.position_percent
-          : (typeof rawStyles.margin_v === 'number'
-              ? Math.round((1 - rawStyles.margin_v / 1920) * 100)
-              : DEFAULT_STYLE.position_percent),
-        uppercase: typeof rawStyles.uppercase === 'boolean'
-          ? rawStyles.uppercase
-          : (rawStyles.text_transform ? rawStyles.text_transform === 'uppercase' : DEFAULT_STYLE.uppercase),
-      };
+      const normalizedStyle = normalizeSubtitleStyle(rawStyles, DEFAULT_STYLE);
 
       set({
         cues: loadedCues,
@@ -367,16 +362,35 @@ export const useSubtitleStore = create<SubtitleState>((set, get) => ({
   applyPreset: (presetName) => {
     const preset = STYLE_PRESETS[presetName];
     if (!preset) return;
-    set((state) => ({
-      style: { ...state.style, ...preset, preset_name: presetName },
-    }));
+    set((state) => {
+      const nextUppercase = preset.uppercase !== undefined ? preset.uppercase : state.style.uppercase;
+      const nextTextColor = preset.text_color || state.style.text_color;
+      return {
+        style: {
+          ...state.style,
+          ...preset,
+          preset_name: presetName,
+          primary_color: preset.primary_color || nextTextColor,
+          uppercase: nextUppercase,
+          text_transform: nextUppercase ? 'uppercase' : 'none',
+        },
+      };
+    });
     showToast(`Applied "${presetName.toUpperCase()}" caption style`, 'info');
   },
 
   setStyleValue: (key, value) => {
-    set((state) => ({
-      style: { ...state.style, [key]: value },
-    }));
+    set((state) => {
+      const updates: Partial<SubtitleStyle> = { [key]: value } as Partial<SubtitleStyle>;
+      if (key === 'uppercase') {
+        updates.text_transform = value ? 'uppercase' : 'none';
+      } else if (key === 'text_color') {
+        updates.primary_color = String(value);
+      } else if (key === 'primary_color') {
+        updates.text_color = String(value);
+      }
+      return { style: { ...state.style, ...updates } };
+    });
   },
 
   setPositionPreset: (preset) => {
@@ -422,8 +436,13 @@ export const useSubtitleStore = create<SubtitleState>((set, get) => ({
   updateCueText: (index, text) => {
     set((state) => {
       const next = [...state.cues];
-      if (next[index]) {
-        next[index] = { ...next[index], text };
+      const target = next[index];
+      if (target) {
+        next[index] = {
+          ...target,
+          text,
+          words: syncCueWords(text, target.start, target.end, target.words),
+        };
       }
       return { cues: next };
     });
@@ -432,34 +451,50 @@ export const useSubtitleStore = create<SubtitleState>((set, get) => ({
   updateCueTiming: (index, field, val) => {
     set((state) => {
       const next = [...state.cues];
-      if (next[index]) {
-        next[index] = { ...next[index], [field]: Math.max(0, val) };
+      const target = next[index];
+      if (target) {
+        const clamped = Math.max(0, val);
+        const newStart = field === 'start' ? clamped : target.start;
+        const newEnd = field === 'end' ? Math.max(newStart + 0.1, clamped) : Math.max(newStart + 0.1, target.end);
+        next[index] = {
+          ...target,
+          start: newStart,
+          end: newEnd,
+          words: syncCueWords(target.text, newStart, newEnd, target.words),
+        };
       }
       return { cues: next };
     });
   },
 
   toggleWordHighlight: (cueIndex, wordIndex) => {
-    set((state) => {
-      const next = [...state.cues];
-      const cue = next[cueIndex];
-      if (cue && cue.words && cue.words[wordIndex]) {
-        cue.words[wordIndex].is_highlighted = !cue.words[wordIndex].is_highlighted;
-      }
-      return { cues: next };
-    });
+    set((state) => ({
+      cues: state.cues.map((cue, idx) => {
+        if (idx !== cueIndex) return cue;
+        const words = cue.words && cue.words.length > 0 ? cue.words : syncCueWords(cue.text, cue.start, cue.end);
+        if (!words[wordIndex]) return cue;
+        return {
+          ...cue,
+          words: words.map((w, wIdx) =>
+            wIdx === wordIndex ? { ...w, is_highlighted: !w.is_highlighted } : w
+          ),
+        };
+      }),
+    }));
   },
 
   toggleCueHighlightAll: (cueIndex) => {
-    set((state) => {
-      const next = [...state.cues];
-      const cue = next[cueIndex];
-      if (cue && cue.words) {
-        const anyOn = cue.words.some((w) => w.is_highlighted);
-        cue.words.forEach((w) => (w.is_highlighted = !anyOn));
-      }
-      return { cues: next };
-    });
+    set((state) => ({
+      cues: state.cues.map((cue, idx) => {
+        if (idx !== cueIndex) return cue;
+        const words = cue.words && cue.words.length > 0 ? cue.words : syncCueWords(cue.text, cue.start, cue.end);
+        const anyOn = words.some((w) => w.is_highlighted);
+        return {
+          ...cue,
+          words: words.map((w) => ({ ...w, is_highlighted: !anyOn })),
+        };
+      }),
+    }));
   },
 
   addCue: () => {
@@ -467,11 +502,13 @@ export const useSubtitleStore = create<SubtitleState>((set, get) => ({
       const last = state.cues[state.cues.length - 1];
       const start = last ? last.end + 0.1 : 0;
       const end = start + 2.5;
+      const text = 'New subtitle caption';
       const newCue: SubtitleCue = {
         index: state.cues.length + 1,
         start,
         end,
-        text: 'New subtitle caption',
+        text,
+        words: syncCueWords(text, start, end),
       };
       return { cues: [...state.cues, newCue] };
     });
@@ -497,14 +534,19 @@ export const useSubtitleStore = create<SubtitleState>((set, get) => ({
   bulkFindAndReplace: () => {
     const { findWord, replaceWord, cues } = get();
     if (!findWord) return;
-    const regex = new RegExp(findWord, 'gi');
+    const regex = new RegExp(escapeRegExp(findWord), 'gi');
     let count = 0;
     const next = cues.map((cue) => {
       const newText = cue.text.replace(regex, () => {
         count++;
         return replaceWord;
       });
-      return { ...cue, text: newText };
+      if (newText === cue.text) return cue;
+      return {
+        ...cue,
+        text: newText,
+        words: syncCueWords(newText, cue.start, cue.end, cue.words),
+      };
     });
     set({ cues: next, findWord: '', replaceWord: '' });
     showToast(`Replaced ${count} occurrences`, 'success');
@@ -655,7 +697,8 @@ export const useSubtitleStore = create<SubtitleState>((set, get) => ({
       set({ activeSubtitleJobId: jobId, burnProgress: 15, currentClipProgress: 15 });
 
       // Poll subtitle job
-      const pollTimer = setInterval(async () => {
+      clearSubtitlePollTimer();
+      activeSubtitlePollTimer = setInterval(async () => {
         try {
           const job = await apiClient.getSubtitleJob(jobId);
           set({
@@ -668,14 +711,14 @@ export const useSubtitleStore = create<SubtitleState>((set, get) => ({
           });
 
           if (job.status === 'completed') {
-            clearInterval(pollTimer);
+            clearSubtitlePollTimer();
             set({ isBurning: false, burnProgress: 100, currentClipProgress: 100, burnStageMsg: 'Done!' });
             showToast('Subtitles & text overlay burned into video successfully!', 'success');
             // Refresh video preview
             set((state) => ({ clipUrl: `${state.clipUrl.split('?')[0]}?t=${Date.now()}` }));
             window.dispatchEvent(new CustomEvent('clipforge:refresh-library'));
           } else if (job.status === 'error') {
-            clearInterval(pollTimer);
+            clearSubtitlePollTimer();
             set({ isBurning: false });
             showToast(job.error || 'Burn failed', 'error');
           }
@@ -707,7 +750,8 @@ export const useSubtitleStore = create<SubtitleState>((set, get) => ({
       const jobId = res.job_id;
       set({ activeSubtitleJobId: jobId });
 
-      const pollTimer = setInterval(async () => {
+      clearSubtitlePollTimer();
+      activeSubtitlePollTimer = setInterval(async () => {
         try {
           const job = await apiClient.getSubtitleJob(jobId);
           set({
@@ -720,12 +764,12 @@ export const useSubtitleStore = create<SubtitleState>((set, get) => ({
           });
 
           if (job.status === 'completed') {
-            clearInterval(pollTimer);
+            clearSubtitlePollTimer();
             set({ isBurning: false, burnProgress: 100, currentClipProgress: 100, burnStageMsg: 'Done!' });
             showToast('Subtitles & text overlays mounted to all reels in folder!', 'success');
             window.dispatchEvent(new CustomEvent('clipforge:refresh-library'));
           } else if (job.status === 'error') {
-            clearInterval(pollTimer);
+            clearSubtitlePollTimer();
             set({ isBurning: false });
             showToast(job.error || 'Group burn failed', 'error');
           }

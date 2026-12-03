@@ -259,7 +259,7 @@ def db_upsert_account(account: Dict[str, Any], user_id: Optional[str] = None) ->
 
     doc = dict(account)
     db.accounts.replace_one(
-        {"id": account["id"]},
+        {"id": account["id"], "user_id": doc["user_id"]},
         doc,
         upsert=True,
     )
@@ -377,8 +377,9 @@ def db_record_publish_job(job: Dict[str, Any]) -> None:
         return
 
     doc = dict(job)
-    doc["_id"] = job.get("job_id") or secrets.token_hex(8)
-    db.publish_history.insert_one(doc)
+    job_id = job.get("job_id") or secrets.token_hex(8)
+    doc["_id"] = job_id
+    db.publish_history.replace_one({"_id": job_id}, doc, upsert=True)
 
 
 def db_get_publish_history(user_id: Optional[str] = None, limit: int = 50) -> List[Dict[str, Any]]:
@@ -399,6 +400,23 @@ def db_get_publish_history(user_id: Optional[str] = None, limit: int = 50) -> Li
     return items
 
 
+def db_delete_publish_record(job_id: str) -> bool:
+    db = get_db()
+    if db is None:
+        return False
+    res = db.publish_history.delete_one({"$or": [{"_id": job_id}, {"job_id": job_id}]})
+    return res.deleted_count > 0
+
+
+def db_clear_publish_history(user_id: Optional[str] = None) -> int:
+    db = get_db()
+    if db is None:
+        return 0
+    query = {"user_id": user_id} if user_id else {}
+    res = db.publish_history.delete_many(query)
+    return res.deleted_count
+
+
 # ------------------------------------------------------------------ #
 # Transcripts & Clip Metadata Persistence                            #
 # ------------------------------------------------------------------ #
@@ -410,7 +428,7 @@ def db_save_transcript(video_id: str, transcript_data: Dict[str, Any]) -> None:
         return
     doc = dict(transcript_data)
     doc["video_id"] = video_id
-    doc["updated_at"] = datetime.datetime.utcnow().isoformat()
+    doc["updated_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
     db.transcripts.replace_one({"video_id": video_id}, doc, upsert=True)
 
 
@@ -432,7 +450,7 @@ def db_save_clip_metadata(clip_name: str, meta: Dict[str, Any]) -> None:
         return
     doc = dict(meta)
     doc["clip_name"] = clip_name
-    doc["updated_at"] = datetime.datetime.utcnow().isoformat()
+    doc["updated_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
     db.clip_metadata.replace_one({"clip_name": clip_name}, doc, upsert=True)
 
 

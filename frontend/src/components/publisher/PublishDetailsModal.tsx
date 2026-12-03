@@ -4,12 +4,9 @@ import {
   ExternalLink,
   Copy,
   Check,
-  CheckCircle2,
   AlertTriangle,
   Clock,
-  Calendar,
   Share2,
-  Layers,
   ChevronDown,
   ChevronUp,
 } from 'lucide-react';

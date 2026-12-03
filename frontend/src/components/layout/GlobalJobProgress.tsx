@@ -1,5 +1,5 @@
 import React, { useEffect } from 'react';
-import { Loader2, X, Check, ArrowDown, Scissors, Rocket, Share2, ExternalLink, Flame, Sparkles } from 'lucide-react';
+import { Loader2, X, Check, ArrowDown, Scissors, Rocket, Share2, ExternalLink, Flame } from 'lucide-react';
 import { useJobsStore } from '../../stores/useJobsStore';
 import { usePublishStore } from '../../stores/usePublishStore';
 import { useSubtitleStore } from '../../stores/useSubtitleStore';
