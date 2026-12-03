@@ -18,6 +18,10 @@ interface JobsState {
   stopJobPolling: () => void;
   dismissActiveJob: () => void;
   cancelActiveJob: (jobId?: string) => Promise<boolean>;
+  pauseActiveJob: (jobId?: string) => Promise<boolean>;
+  resumeActiveJob: (jobId?: string) => Promise<boolean>;
+  retryJob: (jobId: string) => Promise<boolean>;
+  skipBatchJob: (jobId: string) => Promise<boolean>;
   deleteJob: (jobId: string) => Promise<void>;
   clearCompletedJobs: () => Promise<void>;
   deletePublishRecord: (jobId: string) => Promise<void>;
@@ -56,13 +60,17 @@ export const useJobsStore = create<JobsState>((set, get) => ({
         ...j,
         kind: 'video' as const,
         stage_msg: j.stage_msg || j.message || '',
+        last_stage: j.last_stage || j.stage,
+        failed_stage: j.failed_stage || null,
       }));
       const normalizedSubJobs: Job[] = (subRes.jobs || []).map((sj) => ({
         id: sj.job_id,
         kind: 'subtitle' as const,
         status: (sj.status as Job['status']) || 'processing',
         progress: sj.progress || 0,
-        stage: 'subtitles',
+        stage: sj.stage || 'subtitles',
+        last_stage: sj.last_stage || sj.stage || 'burning',
+        failed_stage: sj.failed_stage || null,
         stage_progress: sj.current_clip_progress,
         current_clip: sj.current_clip_index,
         total_clips: sj.total_clips,
@@ -81,7 +89,10 @@ export const useJobsStore = create<JobsState>((set, get) => ({
         batch_id: pj.batch_id,
         status: (pj.status as Job['status']) || 'uploading',
         progress: pj.progress || 0,
-        stage: 'publishing',
+        stage: pj.last_stage || 'publishing',
+        last_stage: pj.last_stage || 'publishing',
+        failed_stage: pj.failed_stage || null,
+        failed_clip_index: pj.failed_clip_index ?? null,
         stage_progress: pj.stage_progress,
         current_clip: pj.current_clip,
         total_clips: pj.total_clips,
@@ -150,6 +161,9 @@ export const useJobsStore = create<JobsState>((set, get) => ({
           get().loadJobsList();
           // Dispatch global refresh event for library
           window.dispatchEvent(new CustomEvent('clipforge:refresh-library'));
+        } else if (job.status === 'paused') {
+          get().stopJobPolling();
+          get().loadJobsList();
         } else if (job.status === 'error' || job.status === 'failed' || job.status === 'cancelled') {
           get().stopJobPolling();
           showToast(job.error || `Job ${job.status}`, 'error');
@@ -205,6 +219,87 @@ export const useJobsStore = create<JobsState>((set, get) => ({
       return true;
     } catch (err: any) {
       showToast(err.response?.data?.detail || 'Failed to cancel job', 'error');
+      return false;
+    }
+  },
+
+  pauseActiveJob: async (jobId) => {
+    const targetId = jobId || get().activeJobId;
+    if (!targetId) return false;
+    const matchingJob = get().jobsList.find((j) => j.id === targetId);
+    try {
+      if (matchingJob?.kind === 'subtitle') {
+        await apiClient.pauseSubtitleJob(targetId);
+      } else if (matchingJob?.kind === 'publish') {
+        await apiClient.pausePublishJob(targetId, matchingJob.is_batch);
+      } else {
+        await apiClient.pauseJob(targetId);
+      }
+      showToast('Job paused at current stage', 'info');
+      if (targetId === get().activeJobId) {
+        get().stopJobPolling();
+        set((state) => ({
+          activeJob: state.activeJob ? { ...state.activeJob, status: 'paused' } : state.activeJob,
+        }));
+      }
+      get().loadJobsList();
+      return true;
+    } catch (err: any) {
+      showToast(err.response?.data?.detail || 'Failed to pause job', 'error');
+      return false;
+    }
+  },
+
+  resumeActiveJob: async (jobId) => {
+    const targetId = jobId || get().activeJobId;
+    if (!targetId) return false;
+    const matchingJob = get().jobsList.find((j) => j.id === targetId);
+    try {
+      if (matchingJob?.kind === 'subtitle') {
+        await apiClient.resumeSubtitleJob(targetId);
+      } else if (matchingJob?.kind === 'publish') {
+        await apiClient.resumePublishJob(targetId, matchingJob.is_batch);
+      } else {
+        await apiClient.resumeJob(targetId);
+        get().startJobPolling(targetId);
+      }
+      showToast('Resuming job from checkpoint...', 'success');
+      get().loadJobsList();
+      return true;
+    } catch (err: any) {
+      showToast(err.response?.data?.detail || 'Failed to resume job', 'error');
+      return false;
+    }
+  },
+
+  retryJob: async (jobId) => {
+    const matchingJob = get().jobsList.find((j) => j.id === jobId);
+    try {
+      if (matchingJob?.kind === 'subtitle') {
+        await apiClient.retrySubtitleJob(jobId);
+      } else if (matchingJob?.kind === 'publish') {
+        await apiClient.retryPublishJob(jobId, matchingJob.is_batch);
+      } else {
+        await apiClient.retryJob(jobId);
+        get().startJobPolling(jobId);
+      }
+      showToast('Retrying from last failed stage...', 'info');
+      get().loadJobsList();
+      return true;
+    } catch (err: any) {
+      showToast(err.response?.data?.detail || 'Failed to retry job', 'error');
+      return false;
+    }
+  },
+
+  skipBatchJob: async (jobId) => {
+    try {
+      await apiClient.skipBatchPublishJob(jobId);
+      showToast('Skipped failed clip and resuming batch...', 'info');
+      get().loadJobsList();
+      return true;
+    } catch (err: any) {
+      showToast(err.response?.data?.detail || 'Failed to skip batch clip', 'error');
       return false;
     }
   },

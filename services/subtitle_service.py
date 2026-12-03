@@ -17,6 +17,7 @@ from typing import Optional, Any, Dict, List, Callable
 from services.transcription_service import normalize_word_timings, synthesize_word_timestamps
 from services.ffmpeg_utils import build_video_encoder_args, run_ffmpeg_with_fallback
 from services.media_utils import (
+    JobPausedError,
     create_safe_temp_ass_path,
     escape_filter_path,
     get_video_duration_cached,
@@ -624,15 +625,18 @@ def burn_subtitles_to_clip(
     overlays: Optional[List[Dict[str, Any]]] = None,
     progress_callback: Optional[Callable[[float, float], None]] = None,
     cancel_event: Optional[threading.Event] = None,
+    pause_event: Optional[threading.Event] = None,
 ) -> Path:
     """
     Burn custom styled ASS subtitles and text overlays into video using FFmpeg.
-    Supports real-time frame/second progress callbacks and cooperative cancellation.
+    Supports real-time frame/second progress callbacks, pause, and cooperative cancellation.
     """
     if not input_video.exists():
         raise FileNotFoundError(f"Input video not found: {input_video}")
     if cancel_event and cancel_event.is_set():
         raise RuntimeError("Job cancelled by user")
+    if pause_event and pause_event.is_set():
+        raise JobPausedError("Job paused by user")
 
     total_duration = probe_video_duration(input_video)
 
@@ -666,6 +670,7 @@ def burn_subtitles_to_clip(
             total_duration=total_duration,
             progress_callback=progress_callback,
             cancel_event=cancel_event,
+            pause_event=pause_event,
         )
         return output_video
     except Exception:

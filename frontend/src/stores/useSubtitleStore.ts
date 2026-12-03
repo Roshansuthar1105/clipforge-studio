@@ -166,6 +166,8 @@ interface SubtitleState {
   replaceWord: string;
 
   isBurning: boolean;
+  isPaused: boolean;
+  isFailed: boolean;
   burnProgress: number;
   currentClipProgress: number;
   currentClipIndex: number;
@@ -185,6 +187,9 @@ interface SubtitleState {
   setActiveTab: (tab: 'bulk' | 'cues' | 'overlay') => void;
   startSubtitleJobPolling: (jobId: string, jobLabel?: string) => void;
   cancelSubtitleJob: () => Promise<boolean>;
+  pauseSubtitleJob: () => Promise<boolean>;
+  resumeSubtitleJob: () => Promise<boolean>;
+  retrySubtitleJob: () => Promise<boolean>;
   dismissSubtitleJob: () => void;
 
   setOverlayValue: (key: keyof TextOverlayConfig, val: any) => void;
@@ -250,6 +255,8 @@ export const useSubtitleStore = create<SubtitleState>((set, get) => ({
   replaceWord: '',
 
   isBurning: false,
+  isPaused: false,
+  isFailed: false,
   burnProgress: 0,
   currentClipProgress: 0,
   currentClipIndex: 1,
@@ -266,6 +273,8 @@ export const useSubtitleStore = create<SubtitleState>((set, get) => ({
       activeSubtitleJobId: null,
       activeSubtitleJobName: null,
       isBurning: false,
+      isPaused: false,
+      isFailed: false,
       burnProgress: 0,
       currentClipProgress: 0,
       burnStageMsg: '',
@@ -281,6 +290,8 @@ export const useSubtitleStore = create<SubtitleState>((set, get) => ({
       persistActiveSubtitleJobId(null);
       set({
         isBurning: false,
+        isPaused: false,
+        isFailed: false,
         activeSubtitleJobId: null,
         activeSubtitleJobName: null,
         burnProgress: 0,
@@ -296,6 +307,57 @@ export const useSubtitleStore = create<SubtitleState>((set, get) => ({
     }
   },
 
+  pauseSubtitleJob: async () => {
+    const targetId = get().activeSubtitleJobId;
+    if (!targetId) return false;
+    try {
+      await apiClient.pauseSubtitleJob(targetId);
+      clearSubtitlePollTimer();
+      set({
+        isBurning: false,
+        isPaused: true,
+        isFailed: false,
+        burnStageMsg: 'Subtitle mounting paused.',
+      });
+      showToast('Subtitle job paused at current stage', 'info');
+      window.dispatchEvent(new CustomEvent('clipforge:refresh-jobs'));
+      return true;
+    } catch {
+      showToast('Failed to pause subtitle job', 'error');
+      return false;
+    }
+  },
+
+  resumeSubtitleJob: async () => {
+    const targetId = get().activeSubtitleJobId;
+    if (!targetId) return false;
+    try {
+      await apiClient.resumeSubtitleJob(targetId);
+      showToast('Resuming subtitle job...', 'success');
+      get().startSubtitleJobPolling(targetId, get().activeSubtitleJobName || undefined);
+      window.dispatchEvent(new CustomEvent('clipforge:refresh-jobs'));
+      return true;
+    } catch {
+      showToast('Failed to resume subtitle job', 'error');
+      return false;
+    }
+  },
+
+  retrySubtitleJob: async () => {
+    const targetId = get().activeSubtitleJobId;
+    if (!targetId) return false;
+    try {
+      await apiClient.retrySubtitleJob(targetId);
+      showToast('Retrying subtitle job from last failed stage...', 'info');
+      get().startSubtitleJobPolling(targetId, get().activeSubtitleJobName || undefined);
+      window.dispatchEvent(new CustomEvent('clipforge:refresh-jobs'));
+      return true;
+    } catch {
+      showToast('Failed to retry subtitle job', 'error');
+      return false;
+    }
+  },
+
   startSubtitleJobPolling: (jobId: string, jobLabel?: string) => {
     clearSubtitlePollTimer();
     persistActiveSubtitleJobId(jobId);
@@ -303,6 +365,8 @@ export const useSubtitleStore = create<SubtitleState>((set, get) => ({
       activeSubtitleJobId: jobId,
       activeSubtitleJobName: jobLabel || state.activeSubtitleJobName || 'Subtitle Burn',
       isBurning: true,
+      isPaused: false,
+      isFailed: false,
     }));
 
     let errorStreak = 0;
@@ -325,7 +389,7 @@ export const useSubtitleStore = create<SubtitleState>((set, get) => ({
         if (job.status === 'completed') {
           clearSubtitlePollTimer();
           persistActiveSubtitleJobId(null);
-          set({ isBurning: false, burnProgress: 100, currentClipProgress: 100, burnStageMsg: job.stage_msg || 'Done!' });
+          set({ isBurning: false, isPaused: false, isFailed: false, burnProgress: 100, currentClipProgress: 100, burnStageMsg: job.stage_msg || 'Done!' });
           showToast(
             isGroup
               ? `Subtitles mounted to all reels in '${jobTitle}'!`
@@ -337,15 +401,18 @@ export const useSubtitleStore = create<SubtitleState>((set, get) => ({
           }
           window.dispatchEvent(new CustomEvent('clipforge:refresh-library'));
           window.dispatchEvent(new CustomEvent('clipforge:refresh-jobs'));
+        } else if (job.status === 'paused') {
+          clearSubtitlePollTimer();
+          set({ isBurning: false, isPaused: true, isFailed: false });
+          window.dispatchEvent(new CustomEvent('clipforge:refresh-jobs'));
         } else if (job.status === 'cancelled') {
           clearSubtitlePollTimer();
           persistActiveSubtitleJobId(null);
-          set({ isBurning: false, activeSubtitleJobId: null, burnProgress: 0 });
+          set({ isBurning: false, isPaused: false, isFailed: false, activeSubtitleJobId: null, burnProgress: 0 });
           window.dispatchEvent(new CustomEvent('clipforge:refresh-jobs'));
-        } else if (job.status === 'error' || job.status === 'failed') {
+        } else if (job.status === 'error' || job.status === 'failed' || job.status === 'partial') {
           clearSubtitlePollTimer();
-          persistActiveSubtitleJobId(null);
-          set({ isBurning: false });
+          set({ isBurning: false, isPaused: false, isFailed: true });
           showToast(job.error || 'Subtitle burn failed', 'error');
           window.dispatchEvent(new CustomEvent('clipforge:refresh-jobs'));
         }
@@ -354,7 +421,7 @@ export const useSubtitleStore = create<SubtitleState>((set, get) => ({
         if (err?.response?.status === 404 || errorStreak >= 5) {
           clearSubtitlePollTimer();
           persistActiveSubtitleJobId(null);
-          set({ isBurning: false, activeSubtitleJobId: null });
+          set({ isBurning: false, isPaused: false, isFailed: false, activeSubtitleJobId: null });
         }
       }
     };

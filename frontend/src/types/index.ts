@@ -20,7 +20,7 @@ export interface VideoMetadata {
 
 export interface JobProgress {
   pct: number;
-  status: 'queued' | 'pending' | 'downloading' | 'slicing' | 'processing' | 'completed' | 'error' | 'failed' | 'cancelled';
+  status: 'queued' | 'pending' | 'downloading' | 'slicing' | 'processing' | 'paused' | 'completed' | 'error' | 'failed' | 'cancelled';
   msg: string;
   stage?: number;
 }
@@ -38,6 +38,7 @@ export interface Job {
     | 'processing'
     | 'uploading'
     | 'running'
+    | 'paused'
     | 'paused_on_failure'
     | 'partial'
     | 'completed'
@@ -48,6 +49,9 @@ export interface Job {
   stage_msg: string;
   message?: string;
   stage?: string;
+  last_stage?: string;
+  failed_stage?: string | null;
+  failed_clip_index?: number | null;
   stage_progress?: number;
   current_clip?: number;
   total_clips?: number;
@@ -76,8 +80,11 @@ export interface Job {
 export interface SubtitleJob {
   job_id: string;
   clip_name?: string;
-  status: 'processing' | 'completed' | 'error' | 'cancelled' | string;
+  status: 'processing' | 'paused' | 'partial' | 'completed' | 'error' | 'failed' | 'cancelled' | string;
   progress: number;
+  stage?: string;
+  last_stage?: string;
+  failed_stage?: string | null;
   current_clip_progress?: number;
   current_clip_index?: number;
   total_clips?: number;
@@ -95,7 +102,9 @@ export interface SubtitleJob {
 
 export interface BatchPublishJob {
   batch_id: string;
-  status: 'running' | 'completed' | 'paused_on_failure' | string;
+  status: 'running' | 'paused' | 'completed' | 'paused_on_failure' | string;
+  last_stage?: string;
+  failed_stage?: string | null;
   progress?: number;
   current_clip_progress?: number;
   current_clip_index?: number;
@@ -302,7 +311,9 @@ export interface ScheduledPost {
   caption?: string;
   privacy: string;
   scheduled_time: string;
-  status: 'scheduled' | 'publishing' | 'completed' | 'failed' | 'cancelled';
+  status: 'scheduled' | 'paused' | 'publishing' | 'completed' | 'failed' | 'cancelled';
+  last_stage?: string;
+  failed_stage?: string | null;
   created_at: string;
   updated_at: string;
   published_at?: string;

@@ -32,6 +32,7 @@ from services.ffmpeg_utils import (
 )
 from services.media_utils import (
     VIDEO_EXTENSIONS,
+    JobPausedError,
     create_safe_temp_ass_path,
     ensure_clip_thumbnail,
     escape_filter_path,
@@ -194,6 +195,7 @@ jobs = {}
 jobs_lock = threading.RLock()
 job_output_dirs = {}
 job_cancel_events: dict[str, threading.Event] = {}
+job_pause_events: dict[str, threading.Event] = {}
 
 
 
@@ -465,12 +467,18 @@ _job_last_db_flush: dict[str, float] = {}
 def update_job(job_id: str, **values):
     snapshot = None
     should_flush_db = False
+    force_transition = bool(values.pop("_force_transition", False))
     with jobs_lock:
         if job_id not in jobs:
             return
-        # Prevent overwriting a cancelled job with completed/failed
-        if jobs[job_id].get("status") == "cancelled" and values.get("status") not in (None, "cancelled"):
-            return
+        cur_status = jobs[job_id].get("status")
+        new_status = values.get("status")
+        # Prevent overwriting a cancelled or paused job with stale background updates
+        if not force_transition:
+            if cur_status == "cancelled" and new_status not in (None, "cancelled"):
+                return
+            if cur_status == "paused" and new_status not in (None, "paused", "cancelled"):
+                return
         if "message" in values and "stage_msg" not in values:
             values["stage_msg"] = values["message"]
         elif "stage_msg" in values and "message" not in values:
@@ -479,7 +487,7 @@ def update_job(job_id: str, **values):
         jobs[job_id]["updated_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
 
         now = time.monotonic()
-        is_terminal = jobs[job_id].get("status") in ("completed", "failed", "cancelled", "error")
+        is_terminal = jobs[job_id].get("status") in ("completed", "failed", "cancelled", "error", "paused")
         has_new_files = "files" in values
         if is_terminal or has_new_files or (now - _job_last_db_flush.get(job_id, 0.0) >= 1.5):
             _job_last_db_flush[job_id] = now
@@ -495,21 +503,58 @@ def update_job(job_id: str, **values):
             pass
 
 
+def _update_job_checkpoint(job_id: str, **cp_values) -> None:
+    """Merge checkpoint metadata onto a job for stage-aware resume and retry."""
+    with jobs_lock:
+        job = jobs.get(job_id)
+        if not job:
+            return
+        cp = dict(job.get("checkpoint") or {})
+        cp.update(cp_values)
+        job["checkpoint"] = cp
+        snapshot = dict(job)
+    if db.is_db_connected():
+        try:
+            db.db_save_job(snapshot)
+        except Exception:
+            pass
+
+
 # --------------------------------------------------
 # VIDEO PROCESSING
 # --------------------------------------------------
 
-def process_job(job_id: str, request: ClipRequest, cancel_event: Optional[threading.Event] = None):
+def process_job(
+    job_id: str,
+    request: ClipRequest,
+    cancel_event: Optional[threading.Event] = None,
+    pause_event: Optional[threading.Event] = None,
+    resume_checkpoint: Optional[dict] = None,
+):
     source_path = None
     downloaded_by_job = False
     video_id: Optional[str] = None
+    current_stage = "downloading"
+    cp_data = dict(resume_checkpoint or {})
+    cp_files: list[dict] = list(cp_data.get("files") or [])
+    cp_completed_indices: set[int] = set(cp_data.get("completed_indices") or [])
+    created_slots: list[Optional[dict]] = []
+
+    def _check_stop():
+        if cancel_event and cancel_event.is_set():
+            raise RuntimeError("Job cancelled by user")
+        if pause_event and pause_event.is_set():
+            raise JobPausedError("Job paused by user")
 
     try:
+        _check_stop()
         update_job(
             job_id,
             status="downloading",
+            stage="downloading",
+            last_stage="downloading",
             progress=5,
-            message="Preparing folders",
+            message="Resuming job..." if resume_checkpoint else "Preparing folders",
         )
 
         download_folder = DOWNLOAD_DIR / safe_name(
@@ -519,7 +564,9 @@ def process_job(job_id: str, request: ClipRequest, cancel_event: Optional[thread
 
         is_ai_viral = (getattr(request, "slicing_mode", "fixed") == "ai_viral") or bool(getattr(request, "moments", None))
 
-        if request.output_path and request.output_path.strip():
+        if cp_data.get("output_folder") and Path(cp_data["output_folder"]).exists():
+            output_folder = Path(cp_data["output_folder"])
+        elif request.output_path and request.output_path.strip():
             output_folder = Path(
                 os.path.expandvars(
                     os.path.expanduser(request.output_path.strip())
@@ -546,7 +593,21 @@ def process_job(job_id: str, request: ClipRequest, cancel_event: Optional[thread
         # --------------------------------------------------
         # Derive a stable, video-unique filename or reuse existing source
         # --------------------------------------------------
-        if request.source_file:
+        cp_source_str = cp_data.get("source_path")
+        cp_source_path = Path(cp_source_str) if cp_source_str else None
+        if cp_source_path and cp_source_path.is_file() and cp_source_path.stat().st_size > 0:
+            source_path = cp_source_path
+            video_id = cp_data.get("video_id") or extract_video_id(request.url or source_path.name)
+            downloaded_by_job = bool(cp_data.get("downloaded_by_job", False))
+            update_job(
+                job_id,
+                status="processing",
+                stage="downloading",
+                last_stage="downloading",
+                progress=35,
+                message=f"Resuming from checkpoint source: {source_path.name}",
+            )
+        elif request.source_file:
             source_path = find_file_in_dir(DOWNLOAD_DIR, request.source_file)
             if not source_path:
                 raise RuntimeError(f"Source file '{Path(request.source_file).name}' not found in downloads folder.")
@@ -581,6 +642,7 @@ def process_job(job_id: str, request: ClipRequest, cancel_event: Optional[thread
                     job_id,
                     status="downloading",
                     stage="downloading",
+                    last_stage="downloading",
                     progress=10,
                     stage_progress=0,
                     message="Starting source video download...",
@@ -590,6 +652,8 @@ def process_job(job_id: str, request: ClipRequest, cancel_event: Optional[thread
                 def dl_progress_hook(d):
                     if cancel_event and cancel_event.is_set():
                         raise RuntimeError("Download cancelled by user")
+                    if pause_event and pause_event.is_set():
+                        raise JobPausedError("Download paused by user")
                     if d.get("status") == "downloading":
                         total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
                         downloaded = d.get("downloaded_bytes") or 0
@@ -671,6 +735,10 @@ def process_job(job_id: str, request: ClipRequest, cancel_event: Optional[thread
                             download_success = True
                             break
                     except Exception as dl_err:
+                        if isinstance(dl_err, JobPausedError) or (pause_event and pause_event.is_set()):
+                            raise JobPausedError("Download paused by user") from dl_err
+                        if cancel_event and cancel_event.is_set():
+                            raise RuntimeError("Download cancelled by user") from dl_err
                         last_dl_error = dl_err
                         continue
 
@@ -729,6 +797,15 @@ def process_job(job_id: str, request: ClipRequest, cancel_event: Optional[thread
                 with jobs_lock:
                     job_output_dirs[job_id] = output_folder
 
+        _update_job_checkpoint(
+            job_id,
+            source_path=str(source_path),
+            video_id=video_id,
+            output_folder=str(output_folder),
+            downloaded_by_job=downloaded_by_job,
+        )
+
+        _check_stop()
         update_job(
             job_id,
             progress=36,
@@ -756,15 +833,21 @@ def process_job(job_id: str, request: ClipRequest, cancel_event: Optional[thread
         eff_video_id = video_id or (source_path.stem if source_path else "")
         active_moments = None
 
-        if request.moments and len(request.moments) > 0:
+        if cp_data.get("active_moments"):
+            active_moments = cp_data["active_moments"]
+        elif request.moments and len(request.moments) > 0:
             active_moments = request.moments
         elif getattr(request, "slicing_mode", "fixed") == "ai_viral" and source_path:
+            current_stage = "viral_detect"
+            _check_stop()
             update_job(
                 job_id,
                 status="processing",
+                stage="viral_detect",
+                last_stage="viral_detect",
                 progress=36,
                 message="AI detecting viral hooks & retention moments with Groq Llama 3.3...",
-                files=[],
+                files=list(cp_files),
             )
             try:
                 from services.viral_moment_service import detect_viral_moments_for_video
@@ -774,6 +857,7 @@ def process_job(job_id: str, request: ClipRequest, cancel_event: Optional[thread
                     max_moments=request.max_clips
                 )
                 active_moments = viral_res.get("moments", [])
+                _update_job_checkpoint(job_id, active_moments=active_moments)
                 logger.info("Auto-detected %d viral moments for job %s", len(active_moments), job_id)
             except Exception as v_err:
                 logger.warning("Auto viral moment detection failed, falling back to interval slicing: %s", v_err)
@@ -798,17 +882,17 @@ def process_job(job_id: str, request: ClipRequest, cancel_event: Optional[thread
         font_path = find_windows_font()
         fontfile = escape_filter_path(font_path)
 
+        current_stage = "clipping"
+        _check_stop()
         update_job(
             job_id,
             status="processing",
+            stage="clipping",
+            last_stage="clipping",
             progress=38,
             message="Rendering preview clip" if request.is_preview else f"Generating {count} vertical clip(s)",
-            files=[],
+            files=list(cp_files),
         )
-
-        if cancel_event and cancel_event.is_set():
-            update_job(job_id, status="cancelled", progress=0, message="Job cancelled by user")
-            return
 
         from services.transcription_service import (
             get_stored_transcript,
@@ -830,11 +914,14 @@ def process_job(job_id: str, request: ClipRequest, cancel_event: Optional[thread
 
         should_burn = bool(getattr(request, "burn_subtitles", False))
         if should_burn and not (parent_tr and parent_tr.get("segments")) and get_groq_api_key():
+            current_stage = "transcribing"
+            _check_stop()
             try:
                 update_job(
                     job_id,
                     status="processing",
                     stage="transcribing",
+                    last_stage="transcribing",
                     progress=37,
                     message="Transcribing source audio once for fast single-pass subtitles...",
                     stage_msg="Transcribing source audio once for fast single-pass subtitles...",
@@ -842,6 +929,9 @@ def process_job(job_id: str, request: ClipRequest, cancel_event: Optional[thread
                 parent_tr = transcribe_video_with_groq(source_path, video_id=eff_video_id)
             except Exception as tr_err:
                 logger.warning("Pre-clipping parent transcription failed (%s), will slice/transcribe per clip", tr_err)
+
+        current_stage = "clipping"
+        _check_stop()
 
         default_sub_styles = {
             "preset_name": "hormozi",
@@ -892,8 +982,36 @@ def process_job(job_id: str, request: ClipRequest, cancel_event: Optional[thread
 
         clip_fractions = [0.0] * actual_count
         completed_flags = [False] * actual_count
-        created_slots: list[Optional[dict]] = [None] * actual_count
+        created_slots = [None] * actual_count
         progress_lock = threading.Lock()
+
+        # Restore previously completed clip slots when resuming/retrying
+        if cp_completed_indices or cp_files:
+            file_by_slot: dict[int, dict] = {}
+            file_by_name: dict[str, dict] = {}
+            for fe in cp_files:
+                if isinstance(fe, dict):
+                    if fe.get("slot_index") is not None:
+                        file_by_slot[int(fe["slot_index"])] = fe
+                    if fe.get("name"):
+                        file_by_name[fe["name"]] = fe
+            for idx_s, spec in enumerate(clip_specs):
+                _, current_moment_s, _, _, raw_title_s = spec
+                stem_base_s = re.sub(r"[_\-\s]*\{part\}", "", raw_title_s, flags=re.IGNORECASE).strip()
+                stem_base_s = re.sub(r"[_\-\s]+part[_\-\s]*$", "", stem_base_s, flags=re.IGNORECASE).strip()
+                safe_stem_s = safe_name(stem_base_s or "clip")
+                expected_name = f"{safe_stem_s} Viral {spec[0] + 1}.mp4" if current_moment_s else f"{safe_stem_s} Part {spec[0] + 1}.mp4"
+                expected_path = output_folder / expected_name
+                if idx_s in cp_completed_indices and expected_path.exists() and expected_path.stat().st_size > 0:
+                    completed_flags[idx_s] = True
+                    clip_fractions[idx_s] = 1.0
+                    rel_p = str(expected_path.relative_to(CLIPS_DIR)).replace("\\", "/") if expected_path.is_relative_to(CLIPS_DIR) else expected_name
+                    created_slots[idx_s] = file_by_slot.get(idx_s) or file_by_name.get(expected_name) or {
+                        "name": expected_name,
+                        "relative_path": rel_p,
+                        "url": f"/media/clips/{urllib.parse.quote(rel_p)}",
+                        "slot_index": idx_s,
+                    }
 
         def _append_overlay_filters(in_pad: str, title: str, part: str, out_prefix: str, title_x_expr: str, part_x_expr: str, title_y: int, part_y: int, title_size: int, part_size: int, title_color: str, part_color: str, title_box: str, part_box: str) -> tuple[str, str]:
             chains = []
@@ -982,9 +1100,10 @@ def process_job(job_id: str, request: ClipRequest, cancel_event: Optional[thread
             return cues_out
 
         def _process_single_clip_task(slot_idx: int, spec: tuple) -> None:
-            index, current_moment, clip_start, clip_duration, raw_title = spec
-            if cancel_event and cancel_event.is_set():
+            if completed_flags[slot_idx]:
                 return
+            _check_stop()
+            index, current_moment, clip_start, clip_duration, raw_title = spec
 
             has_part_in_title = bool(re.search(r"\{part\}", raw_title, re.IGNORECASE))
             if has_part_in_title:
@@ -1153,6 +1272,8 @@ def process_job(job_id: str, request: ClipRequest, cancel_event: Optional[thread
                     return c
 
             def on_clip_progress(processed_secs: float, total_clip_secs: float):
+                if (cancel_event and cancel_event.is_set()) or (pause_event and pause_event.is_set()):
+                    return
                 if total_clip_secs > 0:
                     sub_pct = min(1.0, processed_secs / total_clip_secs)
                     with progress_lock:
@@ -1169,6 +1290,7 @@ def process_job(job_id: str, request: ClipRequest, cancel_event: Optional[thread
                         job_id,
                         status="processing",
                         stage="clipping",
+                        last_stage="clipping",
                         progress=min(96, max(38, overall_pct)),
                         stage_progress=clip_pct,
                         current_clip=min(actual_count, done_n + 1),
@@ -1186,7 +1308,16 @@ def process_job(job_id: str, request: ClipRequest, cancel_event: Optional[thread
                     total_duration=total_render_duration,
                     progress_callback=on_clip_progress,
                     cancel_event=cancel_event,
+                    pause_event=pause_event,
                 )
+            except (JobPausedError, Exception) as ff_err:
+                if (pause_event and pause_event.is_set()) or (cancel_event and cancel_event.is_set()) or isinstance(ff_err, JobPausedError):
+                    if output_path.exists():
+                        try:
+                            output_path.unlink(missing_ok=True)
+                        except Exception:
+                            pass
+                raise
             finally:
                 if ass_temp_path and ass_temp_path.exists():
                     try:
@@ -1252,7 +1383,14 @@ def process_job(job_id: str, request: ClipRequest, cancel_event: Optional[thread
                         temp_burn = output_path.with_name(f"{output_path.stem}_burn_temp.mp4")
                         try:
                             from services.subtitle_service import burn_subtitles_to_clip
-                            burn_subtitles_to_clip(output_path, temp_burn, cues, default_sub_styles)
+                            burn_subtitles_to_clip(
+                                output_path,
+                                temp_burn,
+                                cues,
+                                default_sub_styles,
+                                cancel_event=cancel_event,
+                                pause_event=pause_event,
+                            )
                             if temp_burn.exists() and temp_burn.stat().st_size > 0:
                                 temp_burn.replace(output_path)
                                 clip_meta["subtitles_burned"] = True
@@ -1279,6 +1417,7 @@ def process_job(job_id: str, request: ClipRequest, cancel_event: Optional[thread
                 "name": filename,
                 "relative_path": rel_clip_path,
                 "url": f"/media/clips/{urllib.parse.quote(rel_clip_path)}",
+                "slot_index": slot_idx,
             }
 
             with progress_lock:
@@ -1288,12 +1427,15 @@ def process_job(job_id: str, request: ClipRequest, cancel_event: Optional[thread
                 done_n = sum(1 for f in completed_flags if f)
                 overall_pct = min(96, int(38 + (sum(clip_fractions) / max(actual_count, 1)) * 58))
                 snapshot_files = [item for item in created_slots if item is not None]
+                completed_idx_list = [idx_c for idx_c, flag in enumerate(completed_flags) if flag]
 
+            _update_job_checkpoint(job_id, completed_indices=completed_idx_list)
             update_job(
                 job_id,
                 files=snapshot_files,
                 progress=overall_pct,
                 stage="clipping",
+                last_stage="clipping",
                 stage_progress=100,
                 current_clip=done_n,
                 total_clips=actual_count,
@@ -1312,6 +1454,8 @@ def process_job(job_id: str, request: ClipRequest, cancel_event: Optional[thread
         if cancel_event and cancel_event.is_set():
             update_job(job_id, status="cancelled", message="Job cancelled by user", files=created_files)
             return
+        if pause_event and pause_event.is_set():
+            raise JobPausedError("Job paused by user")
 
         if not created_files:
             raise RuntimeError(
@@ -1346,29 +1490,63 @@ def process_job(job_id: str, request: ClipRequest, cancel_event: Optional[thread
         update_job(
             job_id,
             status="completed",
+            stage="completed",
+            last_stage="completed",
+            failed_stage=None,
+            error=None,
             progress=100,
             message=completion_msg,
             files=created_files,
             is_preview=request.is_preview,
         )
 
+    except JobPausedError:
+        created_files = [item for item in created_slots if item is not None]
+        update_job(
+            job_id,
+            _force_transition=True,
+            status="paused",
+            stage=current_stage,
+            last_stage=current_stage,
+            message=f"Paused at {current_stage} stage",
+            files=created_files,
+        )
     except Exception as error:
+        created_files = [item for item in created_slots if item is not None]
         err_str = str(error).lower()
         if (cancel_event and cancel_event.is_set()) or "cancelled" in err_str:
             update_job(
                 job_id,
+                _force_transition=True,
                 status="cancelled",
                 message="Job was cancelled by user",
+                files=created_files,
+            )
+        elif pause_event and pause_event.is_set():
+            update_job(
+                job_id,
+                _force_transition=True,
+                status="paused",
+                stage=current_stage,
+                last_stage=current_stage,
+                message=f"Paused at {current_stage} stage",
+                files=created_files,
             )
         else:
             update_job(
                 job_id,
                 status="failed",
-                message=str(error)[:4000],
+                stage=current_stage,
+                last_stage=current_stage,
+                failed_stage=current_stage,
+                error=str(error)[:4000],
+                message=f"Failed at {current_stage}: {str(error)[:300]}",
+                files=created_files,
             )
     finally:
         with jobs_lock:
             job_cancel_events.pop(job_id, None)
+            job_pause_events.pop(job_id, None)
 
 
 # --------------------------------------------------
@@ -1551,8 +1729,10 @@ def create_job(request: ClipRequest, authorization: Optional[str] = Header(None)
 
     job_id = uuid.uuid4().hex
     cancel_event = threading.Event()
+    pause_event = threading.Event()
     with jobs_lock:
         job_cancel_events[job_id] = cancel_event
+        job_pause_events[job_id] = pause_event
 
     now = datetime.datetime.now(datetime.timezone.utc).isoformat()
     job_doc = {
@@ -1560,11 +1740,24 @@ def create_job(request: ClipRequest, authorization: Optional[str] = Header(None)
         "job_id": job_id,
         "user_id": user_id,
         "status": "queued",
+        "stage": "queued",
+        "last_stage": "queued",
+        "failed_stage": None,
         "progress": 0,
         "message": "Waiting to start",
+        "stage_msg": "Waiting to start",
         "files": [],
+        "checkpoint": {
+            "source_path": None,
+            "video_id": None,
+            "output_folder": None,
+            "downloaded_by_job": False,
+            "active_moments": None,
+            "completed_indices": [],
+        },
         "created_at": now,
         "updated_at": now,
+        "full_request": request.model_dump(),
         "request": {
             "title": request.title,
             "url": request.url,
@@ -1596,7 +1789,7 @@ def create_job(request: ClipRequest, authorization: Optional[str] = Header(None)
 
     thread = threading.Thread(
         target=process_job,
-        args=(job_id, request, cancel_event),
+        args=(job_id, request, cancel_event, pause_event),
         daemon=True,
     )
     thread.start()
@@ -1669,6 +1862,7 @@ def cancel_job_endpoint(job_id: str):
 
     update_job(
         job_id,
+        _force_transition=True,
         status="cancelled",
         message="Job was cancelled by user",
     )
@@ -1682,6 +1876,127 @@ def cancel_job_endpoint(job_id: str):
     }
 
 
+def _reconstruct_clip_request(job: dict) -> ClipRequest:
+    """Rebuild a ClipRequest from stored full_request or summary request metadata."""
+    raw = job.get("full_request") or job.get("request") or {}
+    clean = {k: v for k, v in raw.items() if k in ClipRequest.model_fields}
+    if not clean.get("url") and not clean.get("source_file"):
+        if job.get("url"):
+            clean["url"] = job["url"]
+    return ClipRequest(**clean)
+
+
+def _resume_or_retry_video_job(job_id: str, allowed_statuses: tuple[str, ...], action_label: str) -> dict:
+    """Shared handler to resume a paused job or retry a failed job from its last stage."""
+    with jobs_lock:
+        job = jobs.get(job_id)
+        if not job and db.is_db_connected():
+            job = db.db_get_job(job_id)
+            if job:
+                jobs[job_id] = job
+
+        if not job:
+            raise HTTPException(status_code=404, detail="Job not found")
+
+        cur_status = job.get("status")
+        if cur_status not in allowed_statuses:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Cannot {action_label} job in '{cur_status}' state",
+            )
+
+        request = _reconstruct_clip_request(job)
+        cp = dict(job.get("checkpoint") or {})
+        cp["files"] = list(job.get("files") or [])
+        last_stage = job.get("failed_stage") or job.get("last_stage") or job.get("stage") or "queued"
+
+        cancel_event = threading.Event()
+        pause_event = threading.Event()
+        job_cancel_events[job_id] = cancel_event
+        job_pause_events[job_id] = pause_event
+
+    resume_msg = f"{action_label.capitalize()}ing from '{last_stage}' stage..."
+    update_job(
+        job_id,
+        _force_transition=True,
+        status="processing" if last_stage not in ("queued", "downloading") else "downloading",
+        stage=last_stage,
+        failed_stage=None,
+        error=None,
+        message=resume_msg,
+        stage_msg=resume_msg,
+    )
+
+    thread = threading.Thread(
+        target=process_job,
+        args=(job_id, request, cancel_event, pause_event, cp),
+        daemon=True,
+    )
+    thread.start()
+
+    with jobs_lock:
+        updated_job = dict(jobs.get(job_id) or job)
+    return {
+        "success": True,
+        "message": resume_msg,
+        "job": updated_job,
+    }
+
+
+@app.post("/api/jobs/{job_id}/pause")
+def pause_job_endpoint(job_id: str):
+    """Cooperatively pause an active video processing job at its current stage."""
+    with jobs_lock:
+        job = jobs.get(job_id)
+        if not job and db.is_db_connected():
+            job = db.db_get_job(job_id)
+            if job:
+                jobs[job_id] = job
+
+        if not job:
+            raise HTTPException(status_code=404, detail="Job not found")
+
+        cur_status = job.get("status")
+        if cur_status == "paused":
+            return {"success": True, "message": "Job is already paused", "job": dict(job)}
+        if cur_status in ("completed", "failed", "error", "cancelled"):
+            raise HTTPException(status_code=400, detail=f"Cannot pause job in '{cur_status}' state")
+
+        ev = job_pause_events.get(job_id)
+        if ev:
+            ev.set()
+        last_stage = job.get("last_stage") or job.get("stage") or cur_status or "processing"
+
+    update_job(
+        job_id,
+        _force_transition=True,
+        status="paused",
+        stage=last_stage,
+        last_stage=last_stage,
+        message=f"Paused at {last_stage} stage",
+    )
+
+    with jobs_lock:
+        updated_job = dict(jobs.get(job_id) or job)
+    return {
+        "success": True,
+        "message": f"Job paused at {last_stage} stage",
+        "job": updated_job,
+    }
+
+
+@app.post("/api/jobs/{job_id}/resume")
+def resume_job_endpoint(job_id: str):
+    """Resume a paused video processing job from its last checkpointed stage."""
+    return _resume_or_retry_video_job(job_id, ("paused",), "resume")
+
+
+@app.post("/api/jobs/{job_id}/retry")
+def retry_job_endpoint(job_id: str):
+    """Retry a failed video processing job starting from the last stage where it failed."""
+    return _resume_or_retry_video_job(job_id, ("failed", "error", "paused"), "retry")
+
+
 @app.delete("/api/jobs/{job_id}")
 def delete_job_endpoint(job_id: str, authorization: Optional[str] = Header(None)):
     """Delete a job record from memory and MongoDB history."""
@@ -1691,6 +2006,7 @@ def delete_job_endpoint(job_id: str, authorization: Optional[str] = Header(None)
     with jobs_lock:
         jobs.pop(job_id, None)
         job_cancel_events.pop(job_id, None)
+        job_pause_events.pop(job_id, None)
 
     deleted = False
     if db.is_db_connected():

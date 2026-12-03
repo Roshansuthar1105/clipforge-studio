@@ -17,7 +17,13 @@ from typing import Optional, List, Dict, Any
 
 from publisher.models import PublishRequest, PublishTarget
 from publisher.schedule_models import CreateScheduleRequest, UpdateScheduleRequest
-from publisher.jobs import start_publish_job, get_publish_job_status, resolve_clip_file
+from publisher.jobs import (
+    start_publish_job,
+    get_publish_job_status,
+    resolve_clip_file,
+    pause_publish_job,
+    resume_publish_job,
+)
 import db
 
 logger = logging.getLogger("clipforge.scheduler")
@@ -28,6 +34,25 @@ _schedule_lock = threading.Lock()
 
 _scheduler_thread: Optional[threading.Thread] = None
 _scheduler_running = False
+_scheduler_paused = False
+
+
+def is_scheduler_paused() -> bool:
+    return _scheduler_paused
+
+
+def pause_scheduler() -> bool:
+    global _scheduler_paused
+    _scheduler_paused = True
+    logger.info("Auto-publishing scheduler daemon PAUSED by user.")
+    return _scheduler_paused
+
+
+def resume_scheduler() -> bool:
+    global _scheduler_paused
+    _scheduler_paused = False
+    logger.info("Auto-publishing scheduler daemon RESUMED by user.")
+    return _scheduler_paused
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -297,10 +322,15 @@ def publish_scheduled_post_now(schedule_id: str) -> Dict[str, Any]:
         raise e
 
 
-def _watch_publish_job(schedule_id: str, job_id: str) -> None:
-    """Monitor background publish job and mark scheduled post completed or failed."""
+def _watch_publish_job(
+    schedule_id: str,
+    job_id: str,
+    previous_succeeded_targets: Optional[List[Dict[str, Any]]] = None,
+) -> None:
+    """Monitor background publish job and mark scheduled post completed, paused, or failed."""
     max_wait = 600  # 10 minutes max
     start_time = time.time()
+    prev_success = list(previous_succeeded_targets or [])
 
     while time.time() - start_time < max_wait:
         time.sleep(3)
@@ -311,16 +341,26 @@ def _watch_publish_job(schedule_id: str, job_id: str) -> None:
         status = job.get("status")
         is_done = job.get("all_done", False)
 
-        if is_done or status in ("success", "completed", "failed", "partial"):
+        if status == "paused":
+            _update_post_status(schedule_id, "paused", {
+                "last_stage": "publishing",
+                "targets_result": prev_success + list(job.get("targets", [])),
+            })
+            return
+
+        if is_done or status in ("success", "completed", "failed", "partial", "cancelled"):
             now = datetime.datetime.now(datetime.timezone.utc).isoformat()
-            targets_result = job.get("targets", [])
+            targets_result = prev_success + list(job.get("targets", []))
             published_urls = [t.get("url") for t in targets_result if t.get("url")]
             any_success = any(t.get("status") == "success" for t in targets_result)
-            all_failed = all(t.get("status") == "failed" for t in targets_result)
+            all_failed = bool(targets_result) and all(t.get("status") == "failed" for t in targets_result)
 
-            if status in ("success", "completed") or (any_success and not all_failed):
+            if status in ("success", "completed") or (any_success and not all_failed and status != "failed"):
                 _update_post_status(schedule_id, "completed", {
                     "published_at": now,
+                    "last_stage": "completed",
+                    "failed_stage": None,
+                    "error_message": None,
                     "targets_result": targets_result,
                     "published_urls": published_urls,
                 })
@@ -328,11 +368,111 @@ def _watch_publish_job(schedule_id: str, job_id: str) -> None:
             else:
                 error = job.get("error") or "Publishing failed for all targets"
                 _update_post_status(schedule_id, "failed", {
+                    "last_stage": "publishing",
+                    "failed_stage": "publishing",
                     "error_message": error,
                     "targets_result": targets_result,
                 })
                 logger.warning("Scheduled post '%s' failed: %s", schedule_id, error)
             return
+
+
+def pause_scheduled_post(schedule_id: str) -> Dict[str, Any]:
+    """Pause a pending or actively publishing scheduled post."""
+    post = get_scheduled_post(schedule_id)
+    if not post:
+        raise ValueError(f"Scheduled post '{schedule_id}' not found")
+
+    cur_status = post.get("status")
+    if cur_status == "paused":
+        return post
+    if cur_status not in ("scheduled", "publishing"):
+        raise ValueError(f"Cannot pause scheduled post in '{cur_status}' state")
+
+    if cur_status == "publishing" and post.get("publish_job_id"):
+        try:
+            pause_publish_job(post["publish_job_id"], is_batch=False)
+        except Exception:
+            pass
+
+    _update_post_status(schedule_id, "paused", {"last_stage": cur_status})
+    return get_scheduled_post(schedule_id) or {**post, "status": "paused", "last_stage": cur_status}
+
+
+def resume_scheduled_post(schedule_id: str) -> Dict[str, Any]:
+    """Resume a paused scheduled post back to the schedule queue or active upload."""
+    post = get_scheduled_post(schedule_id)
+    if not post:
+        raise ValueError(f"Scheduled post '{schedule_id}' not found")
+    if post.get("status") != "paused":
+        raise ValueError(f"Cannot resume scheduled post in '{post.get('status')}' state")
+
+    pub_job_id = post.get("publish_job_id")
+    if post.get("last_stage") == "publishing" and pub_job_id:
+        try:
+            resume_publish_job(pub_job_id, is_batch=False)
+            _update_post_status(schedule_id, "publishing", {"error_message": None})
+            threading.Thread(
+                target=_watch_publish_job,
+                args=(schedule_id, pub_job_id),
+                daemon=True,
+                name=f"watch-publish-{schedule_id}",
+            ).start()
+            return get_scheduled_post(schedule_id) or {**post, "status": "publishing"}
+        except Exception:
+            pass
+
+    _update_post_status(schedule_id, "scheduled", {"error_message": None})
+    return get_scheduled_post(schedule_id) or {**post, "status": "scheduled"}
+
+
+def retry_scheduled_post(schedule_id: str) -> Dict[str, Any]:
+    """Retry a failed scheduled post from the failed stage (skipping already-succeeded channels)."""
+    post = get_scheduled_post(schedule_id)
+    if not post:
+        raise ValueError(f"Scheduled post '{schedule_id}' not found")
+    if post.get("status") not in ("failed", "partial", "paused"):
+        raise ValueError(f"Cannot retry scheduled post in '{post.get('status')}' state")
+
+    targets_result = post.get("targets_result") or []
+    succeeded_targets = [t for t in targets_result if t.get("status") == "success"]
+    succeeded_keys = {(t.get("account_id"), str(t.get("platform", "")).lower()) for t in succeeded_targets}
+
+    remaining_targets: List[PublishTarget] = []
+    for t_data in post.get("targets", []):
+        key = (t_data.get("account_id"), str(t_data.get("platform", "")).lower())
+        if key not in succeeded_keys:
+            remaining_targets.append(PublishTarget(**t_data))
+
+    # If everything already succeeded or nothing filtered, fallback to all configured targets
+    if not remaining_targets:
+        remaining_targets = [PublishTarget(**t_data) for t_data in post.get("targets", [])]
+        succeeded_targets = []
+
+    req = PublishRequest(
+        clip_path=post["clip_path"],
+        targets=remaining_targets,
+        title=post.get("title"),
+        caption=post.get("caption"),
+        privacy=post.get("privacy", "public"),
+    )
+
+    _update_post_status(schedule_id, "publishing", {"error_message": None, "last_stage": "publishing"})
+    try:
+        job = start_publish_job(req)
+        job_id = job["job_id"]
+        _update_post_status(schedule_id, "publishing", {"publish_job_id": job_id, "error_message": None})
+        threading.Thread(
+            target=_watch_publish_job,
+            args=(schedule_id, job_id, succeeded_targets),
+            daemon=True,
+            name=f"watch-publish-{schedule_id}",
+        ).start()
+        return {"success": True, "job_id": job_id, "schedule_id": schedule_id, "retried_targets": len(remaining_targets)}
+    except Exception as e:
+        logger.error("Failed to retry scheduled publish: %s", e)
+        _update_post_status(schedule_id, "failed", {"error_message": str(e), "failed_stage": "publishing"})
+        raise e
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -360,22 +500,25 @@ def _scheduler_loop() -> None:
     logger.info("Social media auto-publishing scheduler daemon started.")
     while _scheduler_running:
         try:
-            now_utc = datetime.datetime.now(datetime.timezone.utc)
-            pending_posts = get_scheduled_posts(status="scheduled")
+            if not _scheduler_paused:
+                now_utc = datetime.datetime.now(datetime.timezone.utc)
+                pending_posts = get_scheduled_posts(status="scheduled")
 
-            for post in pending_posts:
-                sch_time_str = post.get("scheduled_time")
-                if not sch_time_str:
-                    continue
+                for post in pending_posts:
+                    if _scheduler_paused:
+                        break
+                    sch_time_str = post.get("scheduled_time")
+                    if not sch_time_str:
+                        continue
 
-                scheduled_dt = _parse_scheduled_datetime(sch_time_str)
-                if scheduled_dt and scheduled_dt <= now_utc:
-                    post_id = post["id"]
-                    logger.info("Scheduled time reached for post '%s' (due %s). Auto-dispatching...", post_id, sch_time_str)
-                    try:
-                        publish_scheduled_post_now(post_id)
-                    except Exception as err:
-                        logger.error("Auto-publishing error for schedule '%s': %s", post_id, err)
+                    scheduled_dt = _parse_scheduled_datetime(sch_time_str)
+                    if scheduled_dt and scheduled_dt <= now_utc:
+                        post_id = post["id"]
+                        logger.info("Scheduled time reached for post '%s' (due %s). Auto-dispatching...", post_id, sch_time_str)
+                        try:
+                            publish_scheduled_post_now(post_id)
+                        except Exception as err:
+                            logger.error("Auto-publishing error for schedule '%s': %s", post_id, err)
 
         except Exception as exc:
             logger.error("Error in scheduler loop: %s", exc)

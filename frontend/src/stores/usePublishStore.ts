@@ -61,6 +61,8 @@ interface PublishState {
   caption: string;
   isDispatching: boolean;
   isPublishing: boolean;
+  isPaused: boolean;
+  isFailed: boolean;
   pausedOnFailure: boolean;
   pausedErrorMessage: string | null;
   activeBatchId: string | null;
@@ -84,6 +86,9 @@ interface PublishState {
   startPublishPolling: (jobId: string, clipName?: string) => void;
   startBatchPublishPolling: (batchId: string, totalCount?: number, clipName?: string) => void;
   cancelActivePublishJob: () => Promise<boolean>;
+  pauseActivePublishJob: () => Promise<boolean>;
+  resumeActivePublishJob: () => Promise<boolean>;
+  retryFailedPublishJob: () => Promise<boolean>;
   retryPausedBatch: () => Promise<boolean>;
   skipPausedBatch: () => Promise<boolean>;
   dismissPublishJob: () => void;
@@ -100,6 +105,8 @@ export const usePublishStore = create<PublishState>((set, get) => ({
   caption: '',
   isDispatching: false,
   isPublishing: Boolean(persistedInitial),
+  isPaused: false,
+  isFailed: false,
   pausedOnFailure: false,
   pausedErrorMessage: null,
   activeBatchId: persistedInitial?.type === 'batch' ? persistedInitial.id : null,
@@ -135,6 +142,8 @@ export const usePublishStore = create<PublishState>((set, get) => ({
       activeBatchId: null,
       activeClipName: null,
       isPublishing: false,
+      isPaused: false,
+      isFailed: false,
       pausedOnFailure: false,
       pausedErrorMessage: null,
       targetProgress: [],
@@ -162,6 +171,8 @@ export const usePublishStore = create<PublishState>((set, get) => ({
       activeBatchId: null,
       activeClipName: clipName || get().activeClipName,
       isPublishing: true,
+      isPaused: false,
+      isFailed: false,
       pausedOnFailure: false,
       pausedErrorMessage: null,
       totalBatchCount: 1,
@@ -182,7 +193,11 @@ export const usePublishStore = create<PublishState>((set, get) => ({
             batchStageMsg: activeTarget?.stage || statusData.error || '',
           });
         }
-        if (
+        if (statusData?.status === 'paused') {
+          clearPublishPollTimer();
+          set({ isPublishing: false, isPaused: true, isFailed: false });
+          window.dispatchEvent(new CustomEvent('clipforge:refresh-jobs'));
+        } else if (
           statusData &&
           (statusData.status === 'completed' ||
             statusData.status === 'failed' ||
@@ -191,11 +206,16 @@ export const usePublishStore = create<PublishState>((set, get) => ({
             statusData.all_done)
         ) {
           clearPublishPollTimer();
-          persistActivePublishJob(null);
           const isCancelled = statusData.status === 'cancelled';
+          const hasFailure = statusData.status === 'failed' || statusData.status === 'partial';
+          if (!hasFailure) {
+            persistActivePublishJob(null);
+          }
           set({
             isPublishing: false,
-            overallProgress: isCancelled ? get().overallProgress : 100,
+            isPaused: false,
+            isFailed: hasFailure,
+            overallProgress: isCancelled || hasFailure ? get().overallProgress : 100,
           });
           showToast(
             statusData.status === 'completed'
@@ -203,8 +223,8 @@ export const usePublishStore = create<PublishState>((set, get) => ({
               : isCancelled
               ? 'Publishing cancelled.'
               : statusData.status === 'partial'
-              ? 'Clip published with some errors.'
-              : 'Publish completed with errors.',
+              ? 'Clip published with some errors. You can retry failed channels.'
+              : 'Publish failed. You can retry failed channels.',
             statusData.status === 'completed' ? 'success' : 'warning'
           );
           window.dispatchEvent(new CustomEvent('clipforge:refresh-library'));
@@ -214,7 +234,7 @@ export const usePublishStore = create<PublishState>((set, get) => ({
         if (err?.response?.status === 404) {
           clearPublishPollTimer();
           persistActivePublishJob(null);
-          set({ isPublishing: false, activeJobId: null, batchStageMsg: '' });
+          set({ isPublishing: false, isPaused: false, isFailed: false, activeJobId: null, batchStageMsg: '' });
         }
       }
     };
@@ -230,6 +250,8 @@ export const usePublishStore = create<PublishState>((set, get) => ({
       activeBatchId: batchId,
       activeJobId: null,
       isPublishing: true,
+      isPaused: false,
+      isFailed: false,
       pausedOnFailure: false,
       pausedErrorMessage: null,
       totalBatchCount: totalCount || get().totalBatchCount || 1,
@@ -260,20 +282,26 @@ export const usePublishStore = create<PublishState>((set, get) => ({
         if (batch.status === 'completed' || (batch.all_done && batch.status !== 'cancelled')) {
           clearPublishPollTimer();
           persistActivePublishJob(null);
-          set({ isPublishing: false, pausedOnFailure: false, pausedErrorMessage: null, overallProgress: 100 });
+          set({ isPublishing: false, isPaused: false, isFailed: false, pausedOnFailure: false, pausedErrorMessage: null, overallProgress: 100 });
           showToast(`Successfully published all ${resolvedTotal} clips!`, 'success');
           window.dispatchEvent(new CustomEvent('clipforge:refresh-library'));
+          window.dispatchEvent(new CustomEvent('clipforge:refresh-jobs'));
+        } else if (batch.status === 'paused') {
+          clearPublishPollTimer();
+          set({ isPublishing: false, isPaused: true, isFailed: false, pausedOnFailure: false });
           window.dispatchEvent(new CustomEvent('clipforge:refresh-jobs'));
         } else if (batch.status === 'cancelled') {
           clearPublishPollTimer();
           persistActivePublishJob(null);
-          set({ isPublishing: false, pausedOnFailure: false, pausedErrorMessage: null });
+          set({ isPublishing: false, isPaused: false, isFailed: false, pausedOnFailure: false, pausedErrorMessage: null });
           showToast('Batch publishing cancelled.', 'warning');
           window.dispatchEvent(new CustomEvent('clipforge:refresh-jobs'));
         } else if (batch.status === 'paused_on_failure') {
           clearPublishPollTimer();
           set({
             isPublishing: false,
+            isPaused: false,
+            isFailed: true,
             pausedOnFailure: true,
             pausedErrorMessage: batch.error_message || 'Batch publication paused on failure',
           });
@@ -284,7 +312,7 @@ export const usePublishStore = create<PublishState>((set, get) => ({
         if (err?.response?.status === 404) {
           clearPublishPollTimer();
           persistActivePublishJob(null);
-          set({ isPublishing: false, activeBatchId: null, batchStageMsg: '' });
+          set({ isPublishing: false, isPaused: false, isFailed: false, activeBatchId: null, batchStageMsg: '' });
         }
       }
     };
@@ -303,6 +331,8 @@ export const usePublishStore = create<PublishState>((set, get) => ({
       persistActivePublishJob(null);
       set({
         isPublishing: false,
+        isPaused: false,
+        isFailed: false,
         pausedOnFailure: false,
         pausedErrorMessage: null,
         batchStageMsg: 'Publishing cancelled.',
@@ -312,6 +342,68 @@ export const usePublishStore = create<PublishState>((set, get) => ({
       return true;
     } catch (err: any) {
       showToast(err.response?.data?.detail || 'Failed to cancel publish job', 'error');
+      return false;
+    }
+  },
+
+  pauseActivePublishJob: async () => {
+    const { activeBatchId, activeJobId } = get();
+    const targetId = activeBatchId || activeJobId;
+    if (!targetId) return false;
+    try {
+      await apiClient.pausePublishJob(targetId, Boolean(activeBatchId));
+      clearPublishPollTimer();
+      set({
+        isPublishing: false,
+        isPaused: true,
+        isFailed: false,
+        batchStageMsg: 'Publishing paused at current stage.',
+      });
+      showToast('Publishing paused', 'info');
+      window.dispatchEvent(new CustomEvent('clipforge:refresh-jobs'));
+      return true;
+    } catch (err: any) {
+      showToast(err.response?.data?.detail || 'Failed to pause publish job', 'error');
+      return false;
+    }
+  },
+
+  resumeActivePublishJob: async () => {
+    const { activeBatchId, activeJobId, totalBatchCount, activeClipName } = get();
+    const targetId = activeBatchId || activeJobId;
+    if (!targetId) return false;
+    try {
+      await apiClient.resumePublishJob(targetId, Boolean(activeBatchId));
+      showToast('Resuming publish job...', 'success');
+      if (activeBatchId) {
+        get().startBatchPublishPolling(activeBatchId, totalBatchCount, activeClipName || undefined);
+      } else if (activeJobId) {
+        get().startPublishPolling(activeJobId, activeClipName || undefined);
+      }
+      window.dispatchEvent(new CustomEvent('clipforge:refresh-jobs'));
+      return true;
+    } catch (err: any) {
+      showToast(err.response?.data?.detail || 'Failed to resume publish job', 'error');
+      return false;
+    }
+  },
+
+  retryFailedPublishJob: async () => {
+    const { activeBatchId, activeJobId, totalBatchCount, activeClipName } = get();
+    const targetId = activeBatchId || activeJobId;
+    if (!targetId) return false;
+    try {
+      await apiClient.retryPublishJob(targetId, Boolean(activeBatchId));
+      showToast('Retrying failed channels from last stage...', 'info');
+      if (activeBatchId) {
+        get().startBatchPublishPolling(activeBatchId, totalBatchCount, activeClipName || undefined);
+      } else if (activeJobId) {
+        get().startPublishPolling(activeJobId, activeClipName || undefined);
+      }
+      window.dispatchEvent(new CustomEvent('clipforge:refresh-jobs'));
+      return true;
+    } catch (err: any) {
+      showToast(err.response?.data?.detail || 'Failed to retry publish job', 'error');
       return false;
     }
   },

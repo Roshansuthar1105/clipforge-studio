@@ -226,3 +226,16 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+
+
+
+
+
+
+
+# agents
+.agents/
+.agents/**
+.agents/**/**
+.agents/**/**/**

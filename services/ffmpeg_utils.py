@@ -12,6 +12,8 @@ import threading
 import time
 from typing import Callable, Optional
 
+from services.media_utils import JobPausedError
+
 logger = logging.getLogger("clipforge.ffmpeg_utils")
 
 _encoder_lock = threading.Lock()
@@ -137,8 +139,9 @@ def _run_ffmpeg_once(
     total_duration: float,
     progress_callback: Optional[Callable[[float, float], None]] = None,
     cancel_event: Optional[threading.Event] = None,
+    pause_event: Optional[threading.Event] = None,
 ) -> tuple[int, str]:
-    """Execute one FFmpeg command with optional progress pipe parsing and cancellation."""
+    """Execute one FFmpeg command with optional progress pipe parsing, cancellation, and pause."""
     proc = subprocess.Popen(
         cmd,
         stdout=subprocess.PIPE,
@@ -171,6 +174,13 @@ def _run_ffmpeg_once(
                     except Exception:
                         proc.kill()
                     raise RuntimeError("Job cancelled by user")
+                if pause_event and pause_event.is_set():
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=3)
+                    except Exception:
+                        proc.kill()
+                    raise JobPausedError("Job paused by user")
 
                 line = line.strip()
                 if line.startswith(("out_time_us=", "out_time_ms=")):
@@ -195,6 +205,13 @@ def _run_ffmpeg_once(
                     except Exception:
                         proc.kill()
                     raise RuntimeError("Job cancelled by user")
+                if pause_event and pause_event.is_set():
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=3)
+                    except Exception:
+                        proc.kill()
+                    raise JobPausedError("Job paused by user")
                 time.sleep(0.2)
 
         returncode = proc.wait()
@@ -214,6 +231,7 @@ def run_ffmpeg_with_fallback(
     total_duration: float = 0.0,
     progress_callback: Optional[Callable[[float, float], None]] = None,
     cancel_event: Optional[threading.Event] = None,
+    pause_event: Optional[threading.Event] = None,
 ) -> None:
     """
     Build and run an FFmpeg command using the preferred encoder; if a hardware encoder
@@ -221,7 +239,7 @@ def run_ffmpeg_with_fallback(
     """
     encoder = get_preferred_h264_encoder()
     cmd = build_cmd(encoder)
-    returncode, err_text = _run_ffmpeg_once(cmd, total_duration, progress_callback, cancel_event)
+    returncode, err_text = _run_ffmpeg_once(cmd, total_duration, progress_callback, cancel_event, pause_event)
 
     if returncode != 0 and encoder != "libx264":
         logger.warning(
@@ -230,7 +248,7 @@ def run_ffmpeg_with_fallback(
             err_text[-300:],
         )
         cmd_sw = build_cmd("libx264")
-        returncode, err_text = _run_ffmpeg_once(cmd_sw, total_duration, progress_callback, cancel_event)
+        returncode, err_text = _run_ffmpeg_once(cmd_sw, total_duration, progress_callback, cancel_event, pause_event)
 
     if returncode != 0:
         raise RuntimeError(f"FFmpeg error ({returncode}): {err_text[-800:] or 'Unknown FFmpeg failure'}")

@@ -109,6 +109,18 @@ export const apiClient = {
     const res = await api.post(`/api/jobs/${encodeURIComponent(jobId)}/cancel`);
     return res.data;
   },
+  async pauseJob(jobId: string): Promise<{ success: boolean; message?: string; job?: Job }> {
+    const res = await api.post(`/api/jobs/${encodeURIComponent(jobId)}/pause`);
+    return res.data;
+  },
+  async resumeJob(jobId: string): Promise<{ success: boolean; message?: string; job?: Job }> {
+    const res = await api.post(`/api/jobs/${encodeURIComponent(jobId)}/resume`);
+    return res.data;
+  },
+  async retryJob(jobId: string): Promise<{ success: boolean; message?: string; job?: Job }> {
+    const res = await api.post(`/api/jobs/${encodeURIComponent(jobId)}/retry`);
+    return res.data;
+  },
   async deleteJob(jobId: string): Promise<{ success: boolean }> {
     const res = await api.delete(`/api/jobs/${encodeURIComponent(jobId)}`);
     return res.data;
@@ -211,6 +223,27 @@ export const apiClient = {
     const path = isBatch
       ? `/publish/batch/${encodeURIComponent(id)}/cancel`
       : `/publish/${encodeURIComponent(id)}/cancel`;
+    const res = await api.post(path);
+    return res.data;
+  },
+  async pausePublishJob(id: string, isBatch?: boolean): Promise<{ success: boolean; job?: any }> {
+    const path = isBatch
+      ? `/publish/batch/${encodeURIComponent(id)}/pause`
+      : `/publish/${encodeURIComponent(id)}/pause`;
+    const res = await api.post(path);
+    return res.data;
+  },
+  async resumePublishJob(id: string, isBatch?: boolean): Promise<{ success: boolean; job?: any }> {
+    const path = isBatch
+      ? `/publish/batch/${encodeURIComponent(id)}/resume`
+      : `/publish/${encodeURIComponent(id)}/resume`;
+    const res = await api.post(path);
+    return res.data;
+  },
+  async retryPublishJob(id: string, isBatch?: boolean): Promise<{ success: boolean; job?: any }> {
+    const path = isBatch
+      ? `/publish/batch/${encodeURIComponent(id)}/retry`
+      : `/publish/${encodeURIComponent(id)}/retry`;
     const res = await api.post(path);
     return res.data;
   },
@@ -317,6 +350,18 @@ export const apiClient = {
     const res = await api.post(`/api/subtitles/subtitle-jobs/${encodeURIComponent(jobId)}/cancel`);
     return res.data;
   },
+  async pauseSubtitleJob(jobId: string): Promise<{ success: boolean; job?: SubtitleJob }> {
+    const res = await api.post(`/api/subtitles/subtitle-jobs/${encodeURIComponent(jobId)}/pause`);
+    return res.data;
+  },
+  async resumeSubtitleJob(jobId: string): Promise<{ success: boolean; job?: SubtitleJob }> {
+    const res = await api.post(`/api/subtitles/subtitle-jobs/${encodeURIComponent(jobId)}/resume`);
+    return res.data;
+  },
+  async retrySubtitleJob(jobId: string): Promise<{ success: boolean; job?: SubtitleJob }> {
+    const res = await api.post(`/api/subtitles/subtitle-jobs/${encodeURIComponent(jobId)}/retry`);
+    return res.data;
+  },
   async deleteSubtitleJob(jobId: string): Promise<{ success: boolean }> {
     const res = await api.delete(`/api/subtitles/subtitle-jobs/${encodeURIComponent(jobId)}`);
     return res.data;
@@ -398,6 +443,30 @@ export const apiClient = {
   },
   async publishScheduledNow(scheduleId: string): Promise<any> {
     const res = await api.post(`/api/schedule/${encodeURIComponent(scheduleId)}/publish-now`);
+    return res.data;
+  },
+  async pauseScheduledPost(scheduleId: string): Promise<any> {
+    const res = await api.post(`/api/schedule/${encodeURIComponent(scheduleId)}/pause`);
+    return res.data;
+  },
+  async resumeScheduledPost(scheduleId: string): Promise<any> {
+    const res = await api.post(`/api/schedule/${encodeURIComponent(scheduleId)}/resume`);
+    return res.data;
+  },
+  async retryScheduledPost(scheduleId: string): Promise<any> {
+    const res = await api.post(`/api/schedule/${encodeURIComponent(scheduleId)}/retry`);
+    return res.data;
+  },
+  async getSchedulerStatus(): Promise<{ paused: boolean }> {
+    const res = await api.get('/api/schedule/scheduler/status');
+    return res.data;
+  },
+  async pauseScheduler(): Promise<{ success: boolean; paused: boolean }> {
+    const res = await api.post('/api/schedule/scheduler/pause');
+    return res.data;
+  },
+  async resumeScheduler(): Promise<{ success: boolean; paused: boolean }> {
+    const res = await api.post('/api/schedule/scheduler/resume');
     return res.data;
   },
 

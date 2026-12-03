@@ -10,8 +10,11 @@ from publisher.jobs import (
     start_batch_publish_job,
     get_batch_publish_job_status,
     retry_batch_publish_job,
+    retry_single_publish_job,
     list_active_publish_jobs,
     cancel_publish_job,
+    pause_publish_job,
+    resume_publish_job,
     delete_publish_job_entry,
     clear_completed_publish_jobs,
 )
@@ -99,6 +102,30 @@ def cancel_batch_job(batch_id: str):
     return {"success": True, "job": cancelled}
 
 
+@router.post("/batch/{batch_id}/pause")
+def pause_batch_job(batch_id: str):
+    """Cooperatively pause an active batch publish job."""
+    try:
+        paused = pause_publish_job(batch_id, is_batch=True)
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    if not paused:
+        raise HTTPException(status_code=404, detail="Batch publish job not found")
+    return {"success": True, "job": paused}
+
+
+@router.post("/batch/{batch_id}/resume")
+def resume_batch_job(batch_id: str):
+    """Resume a paused batch publish job from its last checkpointed part."""
+    try:
+        resumed = resume_publish_job(batch_id, is_batch=True)
+        return {"success": True, "job": resumed}
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
 @router.get("/jobs")
 @router.get("/jobs/")
 def list_publish_jobs():
@@ -128,6 +155,42 @@ def cancel_single_publish_job(job_id: str):
     if not cancelled:
         raise HTTPException(status_code=404, detail="Publish job not found")
     return {"success": True, "job": cancelled}
+
+
+@router.post("/{job_id}/pause")
+def pause_single_publish_job(job_id: str):
+    """Cooperatively pause an active single publish job."""
+    try:
+        paused = pause_publish_job(job_id, is_batch=False)
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    if not paused:
+        raise HTTPException(status_code=404, detail="Publish job not found")
+    return {"success": True, "job": paused}
+
+
+@router.post("/{job_id}/resume")
+def resume_single_publish_job(job_id: str):
+    """Resume a paused single publish job from remaining channels."""
+    try:
+        resumed = resume_publish_job(job_id, is_batch=False)
+        return {"success": True, "job": resumed}
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+@router.post("/{job_id}/retry")
+def retry_single_publish(job_id: str):
+    """Retry failed channels of a single publish job without re-uploading succeeded ones."""
+    try:
+        retried = retry_single_publish_job(job_id)
+        return {"success": True, "job": retried}
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
 
 
 @router.get("/history")

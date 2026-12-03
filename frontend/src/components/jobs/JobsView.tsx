@@ -10,16 +10,24 @@ import {
   Layers,
   Edit3,
   Play,
+  Pause,
+  RotateCcw,
+  SkipForward,
   CheckCircle2,
   AlertTriangle,
   Loader2,
   Eye,
 } from 'lucide-react';
-import { useJobsStore } from '../../stores/useJobsStore';
-import { useScheduleStore } from '../../stores/useScheduleStore';
-import { useSubtitleStore } from '../../stores/useSubtitleStore';
-import { PublishDetailsModal } from '../publisher/PublishDetailsModal';
-import type { PublishRecord, ScheduledPost } from '../../types';
+import { useJobsStore } from '@/stores/useJobsStore';
+import { useScheduleStore } from '@/stores/useScheduleStore';
+import { useSubtitleStore } from '@/stores/useSubtitleStore';
+import { PublishDetailsModal } from '@/components/publisher/PublishDetailsModal';
+import { Button } from '@/components/ui/button';
+import { Badge } from '@/components/ui/badge';
+import { Card } from '@/components/ui/card';
+import { Progress } from '@/components/ui/progress';
+import { cn } from '@/lib/utils';
+import type { PublishRecord, ScheduledPost } from '@/types';
 
 export const JobsView: React.FC = () => {
   const {
@@ -28,6 +36,10 @@ export const JobsView: React.FC = () => {
     loadJobsList,
     loadPublishHistory,
     cancelActiveJob,
+    pauseActiveJob,
+    resumeActiveJob,
+    retryJob,
+    skipBatchJob,
     deleteJob,
     clearCompletedJobs,
     deletePublishRecord,
@@ -40,6 +52,8 @@ export const JobsView: React.FC = () => {
 
   const {
     isBurning: isSubtitleBurning,
+    isPaused: isSubtitlePaused,
+    isFailed: isSubtitleFailed,
     activeSubtitleJobId,
     burnProgress,
     currentClipProgress: subtitleClipProgress,
@@ -47,15 +61,26 @@ export const JobsView: React.FC = () => {
     totalClips: subtitleTotalClips,
     currentClipName: subtitleClipName,
     burnStageMsg,
+    pauseSubtitleJob,
+    resumeSubtitleJob,
+    retrySubtitleJob,
+    cancelSubtitleJob,
     dismissSubtitleJob,
   } = useSubtitleStore();
 
   const {
     scheduledPosts,
+    schedulerPaused,
     loadScheduledPosts,
+    loadSchedulerStatus,
+    pauseScheduler,
+    resumeScheduler,
     openEditModal,
     cancelSchedule,
     publishNow,
+    pauseSchedule,
+    resumeSchedule,
+    retrySchedule,
     activeFilter: scheduleFilter,
     setFilter: setScheduleFilter,
   } = useScheduleStore();
@@ -70,21 +95,22 @@ export const JobsView: React.FC = () => {
     loadJobsList();
     loadPublishHistory();
     loadScheduledPosts();
+    loadSchedulerStatus();
 
     const handleRefreshJobs = () => loadJobsList();
     window.addEventListener('clipforge:refresh-jobs', handleRefreshJobs);
 
-    // Poller for scheduled posts & background jobs so counts stay fresh
     const timer = setInterval(() => {
       loadScheduledPosts();
       loadJobsList();
+      loadSchedulerStatus();
       setNowMs(Date.now());
     }, 10000);
     return () => {
       window.removeEventListener('clipforge:refresh-jobs', handleRefreshJobs);
       clearInterval(timer);
     };
-  }, [loadJobsList, loadPublishHistory, loadScheduledPosts]);
+  }, [loadJobsList, loadPublishHistory, loadScheduledPosts, loadSchedulerStatus]);
 
   const filteredJobs = jobsList.filter((j) => {
     if (activeJobFilter === 'running')
@@ -96,6 +122,7 @@ export const JobsView: React.FC = () => {
         j.status === 'processing' ||
         j.status === 'uploading' ||
         j.status === 'running' ||
+        j.status === 'paused' ||
         j.status === 'paused_on_failure'
       );
     if (activeJobFilter === 'completed') return j.status === 'completed';
@@ -143,43 +170,45 @@ export const JobsView: React.FC = () => {
   };
 
   return (
-    <div className="space-y-6 animate-in fade-in pb-12">
+    <div className="flex flex-col gap-6 pb-12 animate-in fade-in">
       {/* Top Header & Segmented Tabs */}
-      <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-4">
-        <div className="inline-flex p-1.5 rounded-2xl bg-slate-900/80 border border-white/10 shadow-inner backdrop-blur-md self-start">
+      <div className="flex flex-col items-stretch justify-between gap-4 sm:flex-row sm:items-center">
+        <div className="inline-flex self-start rounded-2xl border border-border bg-slate-900/80 p-1.5 shadow-inner backdrop-blur-md">
           <button
             type="button"
-            className={`px-4 py-2.5 rounded-xl text-xs font-bold transition-all flex items-center gap-2 cursor-pointer ${
+            className={cn(
+              'flex cursor-pointer items-center gap-2 rounded-xl px-4 py-2.5 text-xs font-bold transition-all',
               activeTab === 'jobs'
                 ? 'bg-gradient-to-r from-indigo-600 to-purple-600 text-white shadow-lg shadow-indigo-500/25'
-                : 'text-slate-400 hover:text-white hover:bg-white/5'
-            }`}
+                : 'text-slate-400 hover:bg-white/5 hover:text-white'
+            )}
             onClick={() => setActiveTab('jobs')}
           >
-            <ListChecks className="w-4 h-4" />
+            <ListChecks className="size-4" />
             <span>Background Jobs</span>
-            <span className="px-2 py-0.5 rounded-full text-[10px] bg-white/20 font-mono font-bold">
+            <span className="rounded-full bg-white/20 px-2 py-0.5 font-mono text-[10px] font-bold">
               {jobsList.length}
             </span>
           </button>
 
           <button
             type="button"
-            className={`px-4 py-2.5 rounded-xl text-xs font-bold transition-all flex items-center gap-2 cursor-pointer ${
+            className={cn(
+              'flex cursor-pointer items-center gap-2 rounded-xl px-4 py-2.5 text-xs font-bold transition-all',
               activeTab === 'scheduled'
                 ? 'bg-gradient-to-r from-purple-600 to-pink-600 text-white shadow-lg shadow-purple-500/25'
-                : 'text-slate-400 hover:text-white hover:bg-white/5'
-            }`}
+                : 'text-slate-400 hover:bg-white/5 hover:text-white'
+            )}
             onClick={() => setActiveTab('scheduled')}
           >
-            <Calendar className="w-4 h-4" />
+            <Calendar className="size-4" />
             <span>Scheduled Posts</span>
             {pendingScheduledCount > 0 ? (
-              <span className="px-2 py-0.5 rounded-full text-[10px] bg-pink-500 text-white font-mono font-extrabold animate-pulse">
+              <span className="animate-pulse rounded-full bg-pink-500 px-2 py-0.5 font-mono text-[10px] font-extrabold text-white">
                 {pendingScheduledCount}
               </span>
             ) : (
-              <span className="px-2 py-0.5 rounded-full text-[10px] bg-white/20 font-mono font-bold">
+              <span className="rounded-full bg-white/20 px-2 py-0.5 font-mono text-[10px] font-bold">
                 {scheduledPosts.length}
               </span>
             )}
@@ -187,283 +216,387 @@ export const JobsView: React.FC = () => {
 
           <button
             type="button"
-            className={`px-4 py-2.5 rounded-xl text-xs font-bold transition-all flex items-center gap-2 cursor-pointer ${
+            className={cn(
+              'flex cursor-pointer items-center gap-2 rounded-xl px-4 py-2.5 text-xs font-bold transition-all',
               activeTab === 'history'
                 ? 'bg-gradient-to-r from-indigo-600 to-purple-600 text-white shadow-lg shadow-indigo-500/25'
-                : 'text-slate-400 hover:text-white hover:bg-white/5'
-            }`}
+                : 'text-slate-400 hover:bg-white/5 hover:text-white'
+            )}
             onClick={() => setActiveTab('history')}
           >
-            <History className="w-4 h-4" />
+            <History className="size-4" />
             <span>Publish Audit Log</span>
-            <span className="px-2 py-0.5 rounded-full text-[10px] bg-white/20 font-mono font-bold">
+            <span className="rounded-full bg-white/20 px-2 py-0.5 font-mono text-[10px] font-bold">
               {publishHistory.length}
             </span>
           </button>
         </div>
 
         {/* Clear Action Buttons */}
-        <div>
+        <div className="flex items-center gap-2">
           {activeTab === 'jobs' && jobsList.length > 0 && (
-            <button
-              type="button"
-              className="px-3.5 py-2 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-semibold text-slate-300 transition-all cursor-pointer flex items-center gap-1.5"
-              onClick={clearCompletedJobs}
-            >
-              <Trash2 className="w-3.5 h-3.5 text-slate-400" /> Clear Completed
-            </button>
+            <Button variant="secondary" onClick={clearCompletedJobs}>
+              <Trash2 data-icon="inline-start" />
+              Clear Completed
+            </Button>
           )}
 
           {activeTab === 'history' && publishHistory.length > 0 && (
-            <button
-              type="button"
-              className="px-3.5 py-2 rounded-xl bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/30 text-xs font-semibold text-rose-300 transition-all cursor-pointer flex items-center gap-1.5"
-              onClick={clearPublishHistory}
-            >
-              <Trash2 className="w-3.5 h-3.5 text-rose-400" /> Clear Audit Log
-            </button>
+            <Button variant="destructive" onClick={clearPublishHistory}>
+              <Trash2 data-icon="inline-start" />
+              Clear Audit Log
+            </Button>
           )}
         </div>
       </div>
 
       {/* Tab 1: Background Jobs */}
       {activeTab === 'jobs' && (
-        <div className="space-y-4">
-          <div className="flex gap-2">
+        <div className="flex flex-col gap-4">
+          <div className="flex flex-wrap gap-2">
             {(['all', 'running', 'completed', 'error'] as const).map((f) => (
-              <button
+              <Button
                 key={f}
-                type="button"
-                className={`px-3.5 py-1.5 rounded-xl text-xs font-bold capitalize transition-all cursor-pointer ${
-                  activeJobFilter === f
-                    ? 'bg-indigo-600 text-white shadow-md shadow-indigo-500/25'
-                    : 'bg-slate-900/60 border border-white/10 text-slate-400 hover:text-white'
-                }`}
+                variant={activeJobFilter === f ? 'default' : 'outline'}
+                size="sm"
+                className="capitalize"
                 onClick={() => setJobFilter(f)}
               >
                 {f}
-              </button>
+              </Button>
             ))}
           </div>
 
           {/* Active Subtitle Mounting Card fallback only if not already merged in jobsList */}
-          {(isSubtitleBurning || (activeSubtitleJobId && burnProgress > 0 && burnProgress < 100)) &&
+          {(isSubtitleBurning || isSubtitlePaused || isSubtitleFailed || (activeSubtitleJobId && burnProgress > 0 && burnProgress < 100)) &&
             !jobsList.some((j) => j.id === activeSubtitleJobId) && (
-            <div className="glass-panel p-5 border border-amber-500/40 bg-amber-950/20 rounded-2xl relative overflow-hidden mb-4">
-              <div className="flex items-start justify-between gap-4">
-                <div className="flex-1">
-                  <div className="flex items-center gap-2.5">
-                    <span className="font-mono text-xs text-amber-400 font-semibold px-2 py-0.5 rounded-lg bg-amber-500/10 border border-amber-500/20">
-                      SUBTITLE-JOB
-                    </span>
-                    <span className="px-2.5 py-0.5 rounded-full text-[10px] uppercase font-bold tracking-wider bg-amber-500/15 text-amber-400 border border-amber-500/30">
-                      Mounting Subtitles
-                    </span>
-                    {subtitleTotalClips > 1 && (
-                      <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/30">
-                        Reel {subtitleClipIndex}/{subtitleTotalClips}
-                      </span>
-                    )}
+              <Card className="relative overflow-hidden border-amber-500/40 bg-amber-950/20 p-5">
+                <div className="flex items-start justify-between gap-4">
+                  <div className="flex-1 min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Badge variant="warning" className="font-mono">
+                        SUBTITLE-JOB
+                      </Badge>
+                      <Badge variant={isSubtitleFailed ? 'destructive' : 'warning'}>
+                        {isSubtitlePaused ? 'Paused' : isSubtitleFailed ? 'Failed' : 'Mounting Subtitles'}
+                      </Badge>
+                      {subtitleTotalClips > 1 && (
+                        <Badge variant="warning" className="font-mono">
+                          Reel {subtitleClipIndex}/{subtitleTotalClips}
+                        </Badge>
+                      )}
+                    </div>
+
+                    <h4 className="mt-2 truncate text-sm font-bold text-foreground">
+                      {subtitleClipName || 'Subtitle Mounting Pipeline'}
+                    </h4>
+                    <p className="mt-1 flex items-center gap-1.5 font-mono text-xs text-amber-300">
+                      {isSubtitleBurning && <Loader2 className="size-3.5 animate-spin text-amber-400" />}
+                      <span className="truncate">{burnStageMsg || 'Rendering and burning subtitles...'}</span>
+                    </p>
                   </div>
 
-                  <h4 className="text-sm font-bold text-white mt-2 truncate">
-                    {subtitleClipName || 'Subtitle Mounting Pipeline'}
-                  </h4>
-                  <p className="text-xs text-amber-300 mt-1 flex items-center gap-1.5 font-mono">
-                    <Loader2 className="w-3.5 h-3.5 text-amber-400 animate-spin" />
-                    <span>{burnStageMsg || 'Rendering and burning subtitles...'}</span>
-                  </p>
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <span className="font-mono text-base font-extrabold text-amber-300 mr-1">
+                      {burnProgress}%
+                    </span>
+                    {isSubtitleBurning && (
+                      <>
+                        <Button variant="warning" size="sm" onClick={() => pauseSubtitleJob()}>
+                          <Pause data-icon="inline-start" /> Pause
+                        </Button>
+                        <Button variant="destructive" size="sm" onClick={() => cancelSubtitleJob()}>
+                          <X data-icon="inline-start" /> Cancel
+                        </Button>
+                      </>
+                    )}
+                    {isSubtitlePaused && (
+                      <>
+                        <Button variant="success" size="sm" onClick={() => resumeSubtitleJob()}>
+                          <Play data-icon="inline-start" /> Resume
+                        </Button>
+                        <Button variant="destructive" size="sm" onClick={() => cancelSubtitleJob()}>
+                          <X data-icon="inline-start" /> Cancel
+                        </Button>
+                      </>
+                    )}
+                    {isSubtitleFailed && (
+                      <Button variant="warning" size="sm" onClick={() => retrySubtitleJob()}>
+                        <RotateCcw data-icon="inline-start" /> Retry
+                      </Button>
+                    )}
+                    <Button variant="ghost" size="icon-sm" onClick={() => dismissSubtitleJob()} title="Dismiss notification">
+                      <X />
+                    </Button>
+                  </div>
                 </div>
 
-                <div className="flex items-center gap-3">
-                  <span className="font-mono text-base font-extrabold text-amber-300">
-                    {burnProgress}%
-                  </span>
-                  <button
-                    type="button"
-                    className="p-1.5 rounded-xl text-slate-400 hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
-                    onClick={() => dismissSubtitleJob()}
-                    title="Dismiss notification"
-                  >
-                    <X className="w-4 h-4" />
-                  </button>
-                </div>
-              </div>
-
-              {/* Progress Bars */}
-              <div className="mt-4 space-y-1.5">
-                {subtitleTotalClips > 1 && (
-                  <div>
-                    <div className="flex justify-between text-[10px] font-mono text-amber-300 mb-0.5">
-                      <span>Current Reel: {subtitleClipName || `Reel ${subtitleClipIndex}`}</span>
-                      <span>{subtitleClipProgress}%</span>
-                    </div>
-                    <div className="h-1.5 w-full rounded-full bg-slate-800/80 overflow-hidden border border-white/5">
-                      <div
-                        className="h-full rounded-full bg-amber-400 transition-all duration-300"
-                        style={{ width: `${Math.min(100, Math.max(5, subtitleClipProgress))}%` }}
+                <div className="mt-4 flex flex-col gap-1.5">
+                  {subtitleTotalClips > 1 && (
+                    <div>
+                      <div className="mb-0.5 flex justify-between font-mono text-[10px] text-amber-300">
+                        <span>Current Reel: {subtitleClipName || `Reel ${subtitleClipIndex}`}</span>
+                        <span>{subtitleClipProgress}%</span>
+                      </div>
+                      <Progress
+                        value={Math.max(5, subtitleClipProgress)}
+                        className="h-1.5"
+                        indicatorClassName="bg-amber-400 from-amber-400 to-amber-400"
                       />
                     </div>
-                  </div>
-                )}
-                <div className="h-2 w-full rounded-full bg-slate-800/80 overflow-hidden border border-white/5">
-                  <div
-                    className="h-full rounded-full bg-gradient-to-r from-amber-500 to-yellow-400 transition-all duration-300"
-                    style={{ width: `${Math.min(100, Math.max(0, burnProgress))}%` }}
+                  )}
+                  <Progress
+                    value={burnProgress}
+                    indicatorClassName="from-amber-500 to-yellow-400"
                   />
                 </div>
-              </div>
-            </div>
-          )}
+              </Card>
+            )}
 
           {filteredJobs.length === 0 ? (
-            <div className="p-16 text-center border border-white/10 rounded-3xl bg-slate-900/30 backdrop-blur-md">
-              <div className="w-16 h-16 rounded-3xl bg-indigo-500/10 border border-indigo-500/20 flex items-center justify-center mx-auto mb-4 text-indigo-400">
-                <Layers className="w-8 h-8" />
+            <Card className="p-16 text-center bg-slate-900/30">
+              <div className="mx-auto mb-4 flex size-16 items-center justify-center rounded-3xl border border-indigo-500/20 bg-indigo-500/10 text-indigo-400">
+                <Layers className="size-8" />
               </div>
-              <h3 className="text-base font-bold text-white">No jobs found</h3>
-              <p className="text-xs text-slate-400 mt-1 max-w-sm mx-auto">
+              <h3 className="text-base font-bold text-foreground">No jobs found</h3>
+              <p className="mx-auto mt-1 max-w-sm text-xs text-muted-foreground">
                 Trigger a video slice in the Studio tab to watch background rendering progress here in real-time.
               </p>
-            </div>
+            </Card>
           ) : (
-            <div className="space-y-3">
+            <div className="flex flex-col gap-3">
               {filteredJobs.map((job) => {
-                const isRunning =
+                const isActivelyRunning =
                   job.status === 'queued' ||
                   job.status === 'pending' ||
                   job.status === 'downloading' ||
                   job.status === 'slicing' ||
                   job.status === 'processing' ||
                   job.status === 'uploading' ||
-                  job.status === 'running' ||
-                  job.status === 'paused_on_failure';
+                  job.status === 'running';
+                const isPaused = job.status === 'paused';
+                const isPausedOnFailure = job.status === 'paused_on_failure';
+                const isFailedOrPartial =
+                  job.status === 'error' ||
+                  job.status === 'failed' ||
+                  job.status === 'partial';
                 const isDownloading = job.status === 'downloading' || job.stage === 'downloading';
                 const isClipping = (job.status === 'slicing' || job.status === 'processing') && job.stage === 'clipping';
+                const stageLabel = job.failed_stage || job.last_stage || job.stage;
 
                 return (
-                  <div
+                  <Card
                     key={job.id}
-                    className="glass-panel p-5 transition-all hover:border-indigo-500/40"
+                    className="p-5 hover:border-indigo-500/40"
                   >
-                    <div className="flex items-start justify-between gap-4">
+                    <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-start">
                       <div className="flex-1 min-w-0">
-                        <div className="flex items-center gap-2 flex-wrap">
-                          <span className="font-mono text-xs text-indigo-400 font-semibold px-2 py-0.5 rounded-lg bg-indigo-500/10 border border-indigo-500/20">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="rounded-lg border border-indigo-500/20 bg-indigo-500/10 px-2 py-0.5 font-mono text-xs font-semibold text-indigo-400">
                             #{job.id.slice(0, 8)}
                           </span>
                           {job.kind === 'subtitle' && (
-                            <span className="px-2 py-0.5 rounded-lg text-[10px] uppercase font-bold tracking-wider bg-amber-500/15 text-amber-300 border border-amber-500/30">
-                              Subtitles
-                            </span>
+                            <Badge variant="warning">Subtitles</Badge>
                           )}
                           {job.kind === 'publish' && (
-                            <span className="px-2 py-0.5 rounded-lg text-[10px] uppercase font-bold tracking-wider bg-pink-500/15 text-pink-300 border border-pink-500/30">
-                              Publish
-                            </span>
+                            <Badge variant="pink">Publish</Badge>
                           )}
-                          <span
-                            className={`px-2.5 py-0.5 rounded-full text-[10px] uppercase font-bold tracking-wider ${
+                          <Badge
+                            variant={
                               job.status === 'completed'
-                                ? 'bg-emerald-500/15 text-emerald-400 border border-emerald-500/30'
-                                : job.status === 'error' ||
-                                  job.status === 'failed' ||
-                                  job.status === 'cancelled' ||
-                                  job.status === 'paused_on_failure'
-                                ? 'bg-rose-500/15 text-rose-400 border border-rose-500/30'
-                                : isDownloading
-                                ? 'bg-amber-500/15 text-amber-400 border border-amber-500/30'
-                                : 'bg-indigo-500/15 text-indigo-400 border border-indigo-500/30'
-                            }`}
+                                ? 'success'
+                                : isFailedOrPartial || job.status === 'cancelled' || isPausedOnFailure
+                                ? 'destructive'
+                                : isPaused || isDownloading
+                                ? 'warning'
+                                : 'default'
+                            }
                           >
                             {isDownloading
                               ? 'Downloading'
                               : isClipping
                               ? 'Clipping'
-                              : job.status === 'paused_on_failure'
+                              : isPausedOnFailure
+                              ? 'Paused (Failure)'
+                              : isPaused
                               ? 'Paused'
                               : job.status}
-                          </span>
+                          </Badge>
+                          {(isPaused || isFailedOrPartial || isPausedOnFailure) && stageLabel && (
+                            <Badge variant="outline">
+                              {isFailedOrPartial ? `Failed at: ${stageLabel}` : `Stage: ${stageLabel}`}
+                            </Badge>
+                          )}
                           {job.current_clip && job.total_clips && (
-                            <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded-full bg-purple-500/20 text-purple-300 border border-purple-500/30">
+                            <Badge variant="purple" className="font-mono">
                               Clip {job.current_clip}/{job.total_clips}
-                            </span>
+                            </Badge>
                           )}
                           {job.download_details && isDownloading && (
-                            <span className="text-[10px] font-mono font-semibold px-2 py-0.5 rounded-full bg-amber-500/10 text-amber-300 border border-amber-500/20">
+                            <Badge variant="warning" className="font-mono">
                               {job.download_details.downloaded_mb}/{job.download_details.total_mb} MB ({job.download_details.pct}%)
                               {job.download_details.speed ? ` • ${job.download_details.speed}` : ''}
-                            </span>
+                            </Badge>
                           )}
                         </div>
 
-                        <h4 className="text-sm font-bold text-white mt-2 truncate">
+                        <h4 className="mt-2 truncate text-sm font-bold text-foreground">
                           {job.title || job.url || 'Video Slice Job'}
                         </h4>
-                        <p className="text-xs text-slate-300 mt-1 flex items-center gap-1.5 font-mono truncate" title={job.stage_msg || job.message}>
-                          {isRunning && <Loader2 className="w-3.5 h-3.5 text-indigo-400 animate-spin shrink-0" />}
+                        <p
+                          className="mt-1 flex items-center gap-1.5 truncate font-mono text-xs text-slate-300"
+                          title={job.stage_msg || job.message}
+                        >
+                          {isActivelyRunning && <Loader2 className="size-3.5 shrink-0 animate-spin text-indigo-400" />}
+                          {isPaused && <Pause className="size-3.5 shrink-0 text-amber-400" />}
+                          {(isFailedOrPartial || isPausedOnFailure) && (
+                            <AlertTriangle className="size-3.5 shrink-0 text-rose-400" />
+                          )}
                           <span className="truncate">{job.stage_msg || job.message || 'Processing...'}</span>
                         </p>
                       </div>
 
-                      <div className="flex items-center gap-3 shrink-0">
-                        <div className="text-right">
-                          <span className="font-mono text-base font-extrabold text-white">
+                      <div className="flex flex-wrap items-center justify-end gap-2 self-end sm:self-center shrink-0">
+                        <div className="mr-1 text-right">
+                          <span className="font-mono text-base font-extrabold text-foreground">
                             {Math.round(job.progress)}%
                           </span>
-                          {isRunning && job.stage_progress !== undefined && job.stage_progress > 0 && (
-                            <span className="text-[10px] font-mono text-slate-400 block">
+                          {isActivelyRunning && job.stage_progress !== undefined && job.stage_progress > 0 && (
+                            <span className="block font-mono text-[10px] text-muted-foreground">
                               Step: {Math.round(job.stage_progress)}%
                             </span>
                           )}
                         </div>
-                        {isRunning ? (
-                          <button
-                            type="button"
-                            className="p-2 rounded-xl bg-rose-500/15 border border-rose-500/30 text-rose-400 hover:bg-rose-500/25 transition-all cursor-pointer"
-                            onClick={() => cancelActiveJob(job.id)}
-                            title="Cancel Job"
-                          >
-                            <X className="w-4 h-4" />
-                          </button>
-                        ) : (
-                          <button
-                            type="button"
-                            className="p-2 rounded-xl bg-white/5 border border-white/10 text-slate-400 hover:text-white hover:bg-white/10 transition-all cursor-pointer"
+
+                        {isActivelyRunning && (
+                          <>
+                            <Button
+                              variant="warning"
+                              size="sm"
+                              onClick={() => pauseActiveJob(job.id)}
+                              title="Pause job at current stage"
+                            >
+                              <Pause data-icon="inline-start" />
+                              Pause
+                            </Button>
+                            <Button
+                              variant="destructive"
+                              size="icon"
+                              onClick={() => cancelActiveJob(job.id)}
+                              title="Cancel Job"
+                            >
+                              <X />
+                            </Button>
+                          </>
+                        )}
+
+                        {isPaused && (
+                          <>
+                            <Button
+                              variant="success"
+                              size="sm"
+                              onClick={() => resumeActiveJob(job.id)}
+                              title={`Resume from ${stageLabel || 'last stage'}`}
+                            >
+                              <Play data-icon="inline-start" />
+                              Resume
+                            </Button>
+                            <Button
+                              variant="destructive"
+                              size="icon"
+                              onClick={() => cancelActiveJob(job.id)}
+                              title="Cancel Job"
+                            >
+                              <X />
+                            </Button>
+                          </>
+                        )}
+
+                        {isPausedOnFailure && (
+                          <>
+                            <Button
+                              variant="warning"
+                              size="sm"
+                              onClick={() => retryJob(job.id)}
+                              title="Retry failed clip from last stage"
+                            >
+                              <RotateCcw data-icon="inline-start" />
+                              Retry Part
+                            </Button>
+                            <Button
+                              variant="default"
+                              size="sm"
+                              onClick={() => skipBatchJob(job.id)}
+                              title="Skip failed clip and continue batch"
+                            >
+                              <SkipForward data-icon="inline-start" />
+                              Skip Part
+                            </Button>
+                            <Button
+                              variant="destructive"
+                              size="icon"
+                              onClick={() => cancelActiveJob(job.id)}
+                              title="Cancel Job"
+                            >
+                              <X />
+                            </Button>
+                          </>
+                        )}
+
+                        {isFailedOrPartial && (
+                          <>
+                            <Button
+                              variant="warning"
+                              size="sm"
+                              onClick={() => retryJob(job.id)}
+                              title={`Retry from ${stageLabel || 'last failed stage'}`}
+                            >
+                              <RotateCcw data-icon="inline-start" />
+                              Retry
+                            </Button>
+                            <Button
+                              variant="secondary"
+                              size="icon"
+                              onClick={() => deleteJob(job.id)}
+                              title="Delete from list"
+                            >
+                              <Trash2 />
+                            </Button>
+                          </>
+                        )}
+
+                        {!isActivelyRunning && !isPaused && !isPausedOnFailure && !isFailedOrPartial && (
+                          <Button
+                            variant="secondary"
+                            size="icon"
                             onClick={() => deleteJob(job.id)}
                             title="Delete from list"
                           >
-                            <Trash2 className="w-4 h-4" />
-                          </button>
+                            <Trash2 />
+                          </Button>
                         )}
                       </div>
                     </div>
 
                     {/* Progress Bars */}
-                    <div className="mt-3.5 space-y-1.5">
-                      {isRunning && job.stage_progress !== undefined && job.stage_progress > 0 && (
+                    <div className="mt-3.5 flex flex-col gap-1.5">
+                      {isActivelyRunning && job.stage_progress !== undefined && job.stage_progress > 0 && (
                         <div>
-                          <div className="flex justify-between text-[10px] font-mono text-purple-300 mb-0.5">
+                          <div className="mb-0.5 flex justify-between font-mono text-[10px] text-purple-300">
                             <span>{isClipping ? `Clip ${job.current_clip || 1} Progress` : 'Stage Progress'}</span>
                             <span>{job.stage_progress}%</span>
                           </div>
-                          <div className="h-1.5 w-full rounded-full bg-slate-800/80 overflow-hidden border border-white/5">
-                            <div
-                              className="h-full rounded-full bg-purple-500 transition-all duration-300"
-                              style={{ width: `${Math.min(100, Math.max(0, job.stage_progress))}%` }}
-                            />
-                          </div>
+                          <Progress
+                            value={job.stage_progress}
+                            className="h-1.5"
+                            indicatorClassName="bg-purple-500 from-purple-500 to-purple-500"
+                          />
                         </div>
                       )}
 
-                      <div className="h-2 w-full rounded-full bg-slate-800/80 overflow-hidden p-0.5 border border-white/5">
-                        <div
-                          className="h-full rounded-full bg-gradient-to-r from-indigo-500 via-purple-500 to-pink-500 transition-all duration-300"
-                          style={{ width: `${Math.min(100, Math.max(0, job.progress))}%` }}
-                        />
-                      </div>
+                      <Progress value={job.progress} />
                     </div>
-                  </div>
+                  </Card>
                 );
               })}
             </div>
@@ -473,114 +606,146 @@ export const JobsView: React.FC = () => {
 
       {/* Tab 2: Scheduled Posts (Auto-Publishing Queue) */}
       {activeTab === 'scheduled' && (
-        <div className="space-y-4">
-          <div className="flex gap-2">
-            {(['all', 'scheduled', 'completed', 'failed'] as const).map((f) => (
-              <button
-                key={f}
-                type="button"
-                className={`px-3.5 py-1.5 rounded-xl text-xs font-bold capitalize transition-all cursor-pointer ${
-                  scheduleFilter === f
-                    ? 'bg-purple-600 text-white shadow-md shadow-purple-500/25'
-                    : 'bg-slate-900/60 border border-white/10 text-slate-400 hover:text-white'
-                }`}
-                onClick={() => setScheduleFilter(f)}
-              >
-                {f}
-              </button>
-            ))}
+        <div className="flex flex-col gap-4">
+          <div className="flex flex-col items-stretch justify-between gap-3 sm:flex-row sm:items-center">
+            <div className="flex flex-wrap gap-2">
+              {(['all', 'scheduled', 'paused', 'completed', 'failed'] as const).map((f) => (
+                <Button
+                  key={f}
+                  variant={scheduleFilter === f ? 'default' : 'outline'}
+                  size="sm"
+                  className={cn('capitalize', scheduleFilter === f && 'bg-purple-600 hover:bg-purple-500')}
+                  onClick={() => setScheduleFilter(f)}
+                >
+                  {f}
+                </Button>
+              ))}
+            </div>
+
+            {/* Global Auto-Scheduler Pause / Resume Control */}
+            <div className="flex items-center gap-2 self-start sm:self-auto">
+              <Badge variant={schedulerPaused ? 'warning' : 'success'}>
+                {schedulerPaused ? 'Auto-Scheduler: Paused' : 'Auto-Scheduler: Active'}
+              </Badge>
+              {schedulerPaused ? (
+                <Button variant="success" size="sm" onClick={resumeScheduler}>
+                  <Play data-icon="inline-start" />
+                  Resume Scheduler
+                </Button>
+              ) : (
+                <Button variant="warning" size="sm" onClick={pauseScheduler}>
+                  <Pause data-icon="inline-start" />
+                  Pause Scheduler
+                </Button>
+              )}
+            </div>
           </div>
 
           {scheduledPosts.length === 0 ? (
-            <div className="p-16 text-center border border-white/10 rounded-3xl bg-slate-900/30 backdrop-blur-md">
-              <div className="w-16 h-16 rounded-3xl bg-purple-500/10 border border-purple-500/20 flex items-center justify-center mx-auto mb-4 text-purple-400">
-                <Calendar className="w-8 h-8" />
+            <Card className="p-16 text-center bg-slate-900/30">
+              <div className="mx-auto mb-4 flex size-16 items-center justify-center rounded-3xl border border-purple-500/20 bg-purple-500/10 text-purple-400">
+                <Calendar className="size-8" />
               </div>
-              <h3 className="text-base font-bold text-white">No scheduled posts found</h3>
-              <p className="text-xs text-slate-400 mt-1 max-w-sm mx-auto">
+              <h3 className="text-base font-bold text-foreground">No scheduled posts found</h3>
+              <p className="mx-auto mt-1 max-w-sm text-xs text-muted-foreground">
                 Select any clip in the Library, click Publish, and choose "Schedule for Later" to set automated social posting times.
               </p>
-            </div>
+            </Card>
           ) : (
-            <div className="space-y-3">
+            <div className="flex flex-col gap-3">
               {scheduledPosts.map((post) => {
                 const isPending = post.status === 'scheduled';
+                const isPaused = post.status === 'paused';
                 const isPublishing = post.status === 'publishing';
+                const isFailed = post.status === 'failed';
 
                 return (
-                  <div
+                  <Card
                     key={post.id}
-                    className="glass-panel p-5 flex flex-col lg:flex-row items-start lg:items-center justify-between gap-4 transition-all hover:border-purple-500/40"
+                    className="flex flex-col items-start justify-between gap-4 p-5 hover:border-purple-500/40 lg:flex-row lg:items-center"
                   >
-                    <div className="flex items-start gap-4 flex-1">
+                    <div className="flex flex-1 items-start gap-4 min-w-0">
                       {/* Left Status Icon */}
                       <div
-                        className={`w-12 h-12 rounded-2xl flex items-center justify-center shrink-0 border ${
+                        className={cn(
+                          'flex size-12 shrink-0 items-center justify-center rounded-2xl border',
                           isPending
-                            ? 'bg-purple-500/15 border-purple-500/30 text-purple-400'
+                            ? 'border-purple-500/30 bg-purple-500/15 text-purple-400'
+                            : isPaused
+                            ? 'border-amber-500/30 bg-amber-500/15 text-amber-400'
                             : post.status === 'completed'
-                            ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-400'
-                            : 'bg-rose-500/15 border-rose-500/30 text-rose-400'
-                        }`}
+                            ? 'border-emerald-500/30 bg-emerald-500/15 text-emerald-400'
+                            : 'border-rose-500/30 bg-rose-500/15 text-rose-400'
+                        )}
                       >
                         {isPublishing ? (
-                          <Loader2 className="w-6 h-6 animate-spin" />
+                          <Loader2 className="size-6 animate-spin" />
+                        ) : isPaused ? (
+                          <Pause className="size-6" />
                         ) : isPending ? (
-                          <Calendar className="w-6 h-6" />
+                          <Calendar className="size-6" />
                         ) : post.status === 'completed' ? (
-                          <CheckCircle2 className="w-6 h-6" />
+                          <CheckCircle2 className="size-6" />
                         ) : (
-                          <AlertTriangle className="w-6 h-6" />
+                          <AlertTriangle className="size-6" />
                         )}
                       </div>
 
                       {/* Post Details */}
                       <div className="flex-1 min-w-0">
-                        <div className="flex items-center gap-2.5 flex-wrap">
-                          <h4 className="font-bold text-sm text-white truncate max-w-md">
+                        <div className="flex flex-wrap items-center gap-2.5">
+                          <h4 className="max-w-md truncate text-sm font-bold text-foreground">
                             {post.title || post.clip_name}
                           </h4>
-                          <span
-                            className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider ${
+                          <Badge
+                            variant={
                               isPending
-                                ? 'bg-purple-500/20 text-purple-300 border border-purple-500/30'
+                                ? 'purple'
+                                : isPaused
+                                ? 'warning'
                                 : post.status === 'completed'
-                                ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
-                                : 'bg-rose-500/20 text-rose-300 border border-rose-500/30'
-                            }`}
+                                ? 'success'
+                                : 'destructive'
+                            }
                           >
                             {post.status}
-                          </span>
+                          </Badge>
+                          {(isPaused || isFailed) && (post.failed_stage || post.last_stage) && (
+                            <Badge variant="outline">
+                              {isFailed ? `Failed at: ${post.failed_stage || post.last_stage}` : `Stage: ${post.last_stage}`}
+                            </Badge>
+                          )}
                         </div>
 
                         {/* Scheduled Countdown & Time */}
-                        <div className="flex flex-wrap items-center gap-3 mt-1.5 text-xs text-purple-300 font-medium">
-                          <span className="flex items-center gap-1.5 px-2.5 py-0.5 rounded-lg bg-purple-500/10 border border-purple-500/20">
-                            <Clock className="w-3.5 h-3.5 text-purple-400" />
-                            {formatScheduledCountdown(post.scheduled_time)}
+                        <div className="mt-1.5 flex flex-wrap items-center gap-3 text-xs font-medium text-purple-300">
+                          <span className="flex items-center gap-1.5 rounded-lg border border-purple-500/20 bg-purple-500/10 px-2.5 py-0.5">
+                            <Clock className="size-3.5 text-purple-400" />
+                            {isPaused ? 'Schedule paused' : formatScheduledCountdown(post.scheduled_time)}
                           </span>
                           <span className="text-slate-500">•</span>
-                          <span className="text-slate-400 font-mono text-[11px]">
+                          <span className="font-mono text-[11px] text-muted-foreground">
                             {new Date(post.scheduled_time).toLocaleString()}
                           </span>
                         </div>
 
                         {/* Target Channels */}
-                        <div className="flex items-center gap-2 mt-2 flex-wrap">
-                          <span className="text-[11px] text-slate-400">Targets:</span>
+                        <div className="mt-2 flex flex-wrap items-center gap-2">
+                          <span className="text-[11px] text-muted-foreground">Targets:</span>
                           {post.targets.map((t, idx) => (
                             <span
                               key={idx}
-                              className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-lg text-[10px] font-bold ${
+                              className={cn(
+                                'inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-0.5 text-[10px] font-bold',
                                 t.platform === 'youtube'
-                                  ? 'bg-rose-500/15 text-rose-300 border border-rose-500/30'
+                                  ? 'border-rose-500/30 bg-rose-500/15 text-rose-300'
                                   : t.platform === 'instagram'
-                                  ? 'bg-pink-500/15 text-pink-300 border border-pink-500/30'
-                                  : 'bg-blue-500/15 text-blue-300 border border-blue-500/30'
-                              }`}
+                                  ? 'border-pink-500/30 bg-pink-500/15 text-pink-300'
+                                  : 'border-blue-500/30 bg-blue-500/15 text-blue-300'
+                              )}
                             >
                               {t.avatar_url && (
-                                <img src={t.avatar_url} alt="" className="w-3.5 h-3.5 rounded-full object-cover" />
+                                <img src={t.avatar_url} alt="" className="size-3.5 rounded-full object-cover" />
                               )}
                               <span>{t.account_alias || t.platform}</span>
                             </span>
@@ -589,23 +754,23 @@ export const JobsView: React.FC = () => {
 
                         {/* Error message callout if failed */}
                         {post.error_message && (
-                          <div className="mt-2 text-xs text-rose-300 bg-rose-950/40 p-2 rounded-xl border border-rose-500/20 font-mono">
+                          <div className="mt-2 rounded-xl border border-rose-500/20 bg-rose-950/40 p-2 font-mono text-xs text-rose-300">
                             {post.error_message}
                           </div>
                         )}
 
                         {/* Published URLs if completed */}
                         {post.published_urls && post.published_urls.length > 0 && (
-                          <div className="flex items-center gap-2 mt-2 flex-wrap">
+                          <div className="mt-2 flex flex-wrap items-center gap-2">
                             {post.published_urls.map((url, uidx) => (
                               <a
                                 key={uidx}
                                 href={url}
                                 target="_blank"
                                 rel="noreferrer"
-                                className="px-2.5 py-1 rounded-lg bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-500/30 text-indigo-300 text-xs font-bold transition-all flex items-center gap-1"
+                                className="flex items-center gap-1 rounded-lg border border-indigo-500/30 bg-indigo-500/15 px-2.5 py-1 text-xs font-bold text-indigo-300 transition-all hover:bg-indigo-500/25"
                               >
-                                <ExternalLink className="w-3 h-3" /> View Post
+                                <ExternalLink className="size-3" /> View Post
                               </a>
                             ))}
                           </div>
@@ -614,10 +779,9 @@ export const JobsView: React.FC = () => {
                     </div>
 
                     {/* Actions */}
-                    <div className="flex items-center gap-2.5 self-end lg:self-center shrink-0">
-                      <button
-                        type="button"
-                        className="px-3 py-2 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-bold text-slate-300 hover:text-white transition-all cursor-pointer flex items-center gap-1.5"
+                    <div className="flex flex-wrap items-center gap-2 self-end lg:self-center shrink-0">
+                      <Button
+                        variant="secondary"
                         onClick={() => {
                           setSelectedScheduledPost(post);
                           setSelectedHistoryRecord(null);
@@ -625,41 +789,76 @@ export const JobsView: React.FC = () => {
                         }}
                         title="View complete upload & scheduling details"
                       >
-                        <Eye className="w-3.5 h-3.5 text-indigo-400" /> Details
-                      </button>
+                        <Eye data-icon="inline-start" />
+                        Details
+                      </Button>
 
-                      {isPending && (
-                        <>
-                          <button
-                            type="button"
-                            className="px-3.5 py-2 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-bold text-slate-300 hover:text-white transition-all cursor-pointer flex items-center gap-1.5"
-                            onClick={() => openEditModal(post)}
-                            title="Edit scheduled time, title, caption, or targets"
-                          >
-                            <Edit3 className="w-3.5 h-3.5 text-indigo-400" /> Edit Schedule
-                          </button>
-
-                          <button
-                            type="button"
-                            className="px-3.5 py-2 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-xs font-bold text-white shadow-md shadow-emerald-500/20 transition-all cursor-pointer flex items-center gap-1.5"
-                            onClick={() => publishNow(post.id)}
-                            title="Bypass timer and publish immediately"
-                          >
-                            <Play className="w-3.5 h-3.5 fill-current" /> Publish Now
-                          </button>
-                        </>
+                      {(isPending || isPaused) && (
+                        <Button
+                          variant="secondary"
+                          onClick={() => openEditModal(post)}
+                          title="Edit scheduled time, title, caption, or targets"
+                        >
+                          <Edit3 data-icon="inline-start" />
+                          Edit
+                        </Button>
                       )}
 
-                      <button
-                        type="button"
-                        className="p-2 rounded-xl bg-white/5 hover:bg-rose-500/15 border border-white/10 hover:border-rose-500/30 text-slate-400 hover:text-rose-400 transition-all cursor-pointer"
+                      {(isPending || isPublishing) && (
+                        <Button
+                          variant="warning"
+                          onClick={() => pauseSchedule(post.id)}
+                          title="Pause this scheduled post"
+                        >
+                          <Pause data-icon="inline-start" />
+                          Pause
+                        </Button>
+                      )}
+
+                      {isPaused && (
+                        <Button
+                          variant="success"
+                          onClick={() => resumeSchedule(post.id)}
+                          title="Resume this scheduled post"
+                        >
+                          <Play data-icon="inline-start" />
+                          Resume
+                        </Button>
+                      )}
+
+                      {isPending && (
+                        <Button
+                          className="bg-gradient-to-r from-emerald-600 to-teal-600 text-white hover:from-emerald-500 hover:to-teal-500"
+                          onClick={() => publishNow(post.id)}
+                          title="Bypass timer and publish immediately"
+                        >
+                          <Play data-icon="inline-start" className="fill-current" />
+                          Publish Now
+                        </Button>
+                      )}
+
+                      {isFailed && (
+                        <Button
+                          variant="warning"
+                          onClick={() => retrySchedule(post.id)}
+                          title="Retry publishing from the failed stage/channels"
+                        >
+                          <RotateCcw data-icon="inline-start" />
+                          Retry
+                        </Button>
+                      )}
+
+                      <Button
+                        variant="secondary"
+                        size="icon"
+                        className="hover:border-rose-500/30 hover:bg-rose-500/15 hover:text-rose-400"
                         onClick={() => cancelSchedule(post.id)}
                         title="Cancel scheduled post"
                       >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
+                        <Trash2 />
+                      </Button>
                     </div>
-                  </div>
+                  </Card>
                 );
               })}
             </div>
@@ -669,36 +868,33 @@ export const JobsView: React.FC = () => {
 
       {/* Tab 3: Publish Audit Log */}
       {activeTab === 'history' && (
-        <div className="space-y-4">
-          <div className="flex gap-2">
+        <div className="flex flex-col gap-4">
+          <div className="flex flex-wrap gap-2">
             {(['all', 'youtube', 'instagram', 'facebook'] as const).map((p) => (
-              <button
+              <Button
                 key={p}
-                type="button"
-                className={`px-3.5 py-1.5 rounded-xl text-xs font-bold capitalize transition-all cursor-pointer ${
-                  activePublishFilter === p
-                    ? 'bg-indigo-600 text-white shadow-md shadow-indigo-500/25'
-                    : 'bg-slate-900/60 border border-white/10 text-slate-400 hover:text-white'
-                }`}
+                variant={activePublishFilter === p ? 'default' : 'outline'}
+                size="sm"
+                className="capitalize"
                 onClick={() => setPublishFilter(p)}
               >
                 {p}
-              </button>
+              </Button>
             ))}
           </div>
 
           {filteredHistory.length === 0 ? (
-            <div className="p-16 text-center border border-white/10 rounded-3xl bg-slate-900/30 backdrop-blur-md">
-              <div className="w-16 h-16 rounded-3xl bg-indigo-500/10 border border-indigo-500/20 flex items-center justify-center mx-auto mb-4 text-indigo-400">
-                <History className="w-8 h-8" />
+            <Card className="p-16 text-center bg-slate-900/30">
+              <div className="mx-auto mb-4 flex size-16 items-center justify-center rounded-3xl border border-indigo-500/20 bg-indigo-500/10 text-indigo-400">
+                <History className="size-8" />
               </div>
-              <h3 className="text-base font-bold text-white">No publish records yet</h3>
-              <p className="text-xs text-slate-400 mt-1 max-w-sm mx-auto">
+              <h3 className="text-base font-bold text-foreground">No publish records yet</h3>
+              <p className="mx-auto mt-1 max-w-sm text-xs text-muted-foreground">
                 Publish a clip from the Library or wait for an automated scheduler post to see verified audit records and direct post links here.
               </p>
-            </div>
+            </Card>
           ) : (
-            <div className="space-y-3">
+            <div className="flex flex-col gap-3">
               {filteredHistory.map((rec, i) => {
                 const targets = rec.targets && rec.targets.length > 0 ? rec.targets : [];
                 const anySuccess = targets.some((t) => t.status === 'success' || t.url);
@@ -709,36 +905,36 @@ export const JobsView: React.FC = () => {
                   (allSuccess ? 'completed' : allFailed ? 'failed' : anySuccess ? 'partial' : 'completed');
 
                 return (
-                  <div
+                  <Card
                     key={rec.job_id || i}
-                    className="glass-panel p-5 space-y-3.5 transition-all hover:border-indigo-500/30"
+                    className="flex flex-col gap-3.5 p-5 hover:border-indigo-500/30"
                   >
                     {/* Top Row: Title, Job ID, Status, Timestamp & Action Buttons */}
-                    <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 border-b border-white/5 pb-3">
+                    <div className="flex flex-col items-start justify-between gap-3 border-b border-white/5 pb-3 sm:flex-row sm:items-center">
                       <div className="min-w-0">
-                        <div className="flex items-center gap-2.5 flex-wrap">
-                          <h4 className="font-bold text-sm text-white truncate max-w-md">
+                        <div className="flex flex-wrap items-center gap-2.5">
+                          <h4 className="max-w-md truncate text-sm font-bold text-foreground">
                             {rec.title || rec.clip_name}
                           </h4>
-                          <span
-                            className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider ${
+                          <Badge
+                            variant={
                               overallStatus === 'completed' || overallStatus === 'published'
-                                ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
+                                ? 'success'
                                 : overallStatus === 'failed'
-                                ? 'bg-rose-500/20 text-rose-300 border border-rose-500/30'
-                                : 'bg-amber-500/20 text-amber-300 border border-amber-500/30'
-                            }`}
+                                ? 'destructive'
+                                : 'warning'
+                            }
                           >
                             {overallStatus}
-                          </span>
+                          </Badge>
                           {rec.job_id && (
                             <span className="font-mono text-[10px] text-slate-500">
                               #{rec.job_id.slice(0, 8)}
                             </span>
                           )}
                         </div>
-                        <div className="text-[11px] text-slate-400 mt-0.5 flex items-center gap-2">
-                          <span className="font-mono text-slate-500 truncate max-w-xs">{rec.clip_name}</span>
+                        <div className="mt-0.5 flex items-center gap-2 text-[11px] text-muted-foreground">
+                          <span className="max-w-xs truncate font-mono text-slate-500">{rec.clip_name}</span>
                           <span>•</span>
                           <span>
                             {rec.published_at ? new Date(rec.published_at).toLocaleString() : 'Recently'}
@@ -747,9 +943,9 @@ export const JobsView: React.FC = () => {
                       </div>
 
                       <div className="flex items-center gap-2 self-end sm:self-center shrink-0">
-                        <button
-                          type="button"
-                          className="px-3 py-1.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-bold text-slate-300 hover:text-white transition-all cursor-pointer flex items-center gap-1.5"
+                        <Button
+                          variant="secondary"
+                          size="sm"
                           onClick={() => {
                             setSelectedHistoryRecord(rec);
                             setSelectedScheduledPost(null);
@@ -757,27 +953,29 @@ export const JobsView: React.FC = () => {
                           }}
                           title="View complete upload report and parameters"
                         >
-                          <Eye className="w-3.5 h-3.5 text-indigo-400" /> Details
-                        </button>
+                          <Eye data-icon="inline-start" />
+                          Details
+                        </Button>
 
-                        <button
-                          type="button"
-                          className="p-1.5 rounded-xl bg-white/5 hover:bg-rose-500/15 border border-white/10 hover:border-rose-500/30 text-slate-400 hover:text-rose-400 transition-all cursor-pointer"
+                        <Button
+                          variant="secondary"
+                          size="icon-sm"
+                          className="hover:border-rose-500/30 hover:bg-rose-500/15 hover:text-rose-400"
                           onClick={() => deletePublishRecord(rec.job_id)}
                           title="Delete from history"
                         >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
+                          <Trash2 />
+                        </Button>
                       </div>
                     </div>
 
                     {/* Channels & Targets List */}
-                    <div className="space-y-2">
-                      <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block">
+                    <div className="flex flex-col gap-2">
+                      <span className="block text-[10px] font-bold uppercase tracking-wider text-muted-foreground">
                         Destinations & Published Links ({targets.length})
                       </span>
 
-                      <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                      <div className="grid grid-cols-1 gap-2 md:grid-cols-2">
                         {targets.map((tgt, tidx) => {
                           const isTargetSuccess = tgt.status === 'success';
                           const isTargetFailed = tgt.status === 'failed';
@@ -785,41 +983,43 @@ export const JobsView: React.FC = () => {
                           return (
                             <div
                               key={tidx}
-                              className="p-2.5 rounded-xl border border-white/5 bg-slate-900/60 flex flex-col gap-1.5"
+                              className="flex flex-col gap-1.5 rounded-xl border border-white/5 bg-slate-900/60 p-2.5"
                             >
                               <div className="flex items-center justify-between gap-2">
                                 <div className="flex items-center gap-2 min-w-0">
                                   <span
-                                    className={`px-1.5 py-0.5 rounded text-[9px] font-bold uppercase shrink-0 ${
+                                    className={cn(
+                                      'shrink-0 rounded px-1.5 py-0.5 text-[9px] font-bold uppercase',
                                       tgt.platform === 'youtube'
                                         ? 'bg-rose-500/20 text-rose-400'
                                         : tgt.platform === 'instagram'
                                         ? 'bg-pink-500/20 text-pink-400'
                                         : 'bg-blue-500/20 text-blue-400'
-                                    }`}
+                                    )}
                                   >
                                     {tgt.platform}
                                   </span>
-                                  <span className="text-xs font-semibold text-white truncate">
+                                  <span className="truncate text-xs font-semibold text-foreground">
                                     {tgt.account_alias || tgt.platform}
                                   </span>
                                 </div>
 
-                                <span
-                                  className={`px-2 py-0.5 rounded-full text-[9px] font-bold uppercase ${
+                                <Badge
+                                  variant={
                                     isTargetSuccess
-                                      ? 'bg-emerald-500/20 text-emerald-300'
+                                      ? 'success'
                                       : isTargetFailed
-                                      ? 'bg-rose-500/20 text-rose-300'
-                                      : 'bg-indigo-500/20 text-indigo-300'
-                                  }`}
+                                      ? 'destructive'
+                                      : 'default'
+                                  }
+                                  className="text-[9px]"
                                 >
                                   {tgt.status}
-                                </span>
+                                </Badge>
                               </div>
 
                               {tgt.error && (
-                                <p className="text-[10px] text-rose-300 font-mono line-clamp-2 bg-rose-950/30 p-1.5 rounded">
+                                <p className="line-clamp-2 rounded bg-rose-950/30 p-1.5 font-mono text-[10px] text-rose-300">
                                   {tgt.error}
                                 </p>
                               )}
@@ -829,9 +1029,9 @@ export const JobsView: React.FC = () => {
                                   href={tgt.url}
                                   target="_blank"
                                   rel="noreferrer"
-                                  className="text-xs font-bold text-indigo-400 hover:text-indigo-300 flex items-center gap-1 pt-0.5 transition-colors self-start"
+                                  className="flex items-center gap-1 self-start pt-0.5 text-xs font-bold text-indigo-400 transition-colors hover:text-indigo-300"
                                 >
-                                  <ExternalLink className="w-3 h-3" /> View Post
+                                  <ExternalLink className="size-3" /> View Post
                                 </a>
                               )}
                             </div>
@@ -839,7 +1039,7 @@ export const JobsView: React.FC = () => {
                         })}
                       </div>
                     </div>
-                  </div>
+                  </Card>
                 );
               })}
             </div>

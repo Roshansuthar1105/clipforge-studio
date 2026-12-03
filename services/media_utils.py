@@ -22,6 +22,11 @@ from urllib.parse import parse_qs, urlparse
 
 logger = logging.getLogger("clipforge.media_utils")
 
+
+class JobPausedError(RuntimeError):
+    """Raised when a background job subprocess is cooperatively paused by the user."""
+
+
 VIDEO_EXTENSIONS = (".mp4", ".mkv", ".webm", ".mov")
 IGNORED_CLIP_SUFFIXES = ("_temp_burn.mp4", "_burn_temp.mp4", ".raw.mp4", "_raw.mp4")
 
@@ -172,8 +177,9 @@ def format_duration(seconds: float) -> str:
 def run_subprocess_cancellable(
     command: list[str],
     cancel_event: Optional[threading.Event] = None,
+    pause_event: Optional[threading.Event] = None,
 ) -> str:
-    """Execute a CLI command with responsive cancellation support."""
+    """Execute a CLI command with responsive cancellation and pause support."""
     try:
         proc = subprocess.Popen(
             command,
@@ -200,6 +206,16 @@ def run_subprocess_cancellable(
                 except Exception:
                     pass
             raise RuntimeError("Process cancelled by user")
+        if pause_event and pause_event.is_set():
+            try:
+                proc.terminate()
+                proc.wait(timeout=2)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            raise JobPausedError("Process paused by user")
         try:
             out, err = proc.communicate(timeout=0.2)
             stdout += out or ""

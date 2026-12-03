@@ -4,25 +4,33 @@ import { apiClient, showToast } from '../api/client';
 
 interface ScheduleState {
   scheduledPosts: ScheduledPost[];
-  activeFilter: 'all' | 'scheduled' | 'completed' | 'failed';
+  activeFilter: 'all' | 'scheduled' | 'paused' | 'completed' | 'failed';
+  schedulerPaused: boolean;
   isLoading: boolean;
   isEditModalOpen: boolean;
   editingPost: ScheduledPost | null;
 
   // Actions
   loadScheduledPosts: () => Promise<void>;
+  loadSchedulerStatus: () => Promise<void>;
+  pauseScheduler: () => Promise<boolean>;
+  resumeScheduler: () => Promise<boolean>;
   createSchedule: (payload: CreateSchedulePayload) => Promise<boolean>;
   openEditModal: (post: ScheduledPost) => void;
   closeEditModal: () => void;
   updateSchedule: (scheduleId: string, updates: UpdateSchedulePayload) => Promise<boolean>;
   cancelSchedule: (scheduleId: string) => Promise<boolean>;
   publishNow: (scheduleId: string) => Promise<boolean>;
-  setFilter: (filter: 'all' | 'scheduled' | 'completed' | 'failed') => void;
+  pauseSchedule: (scheduleId: string) => Promise<boolean>;
+  resumeSchedule: (scheduleId: string) => Promise<boolean>;
+  retrySchedule: (scheduleId: string) => Promise<boolean>;
+  setFilter: (filter: 'all' | 'scheduled' | 'paused' | 'completed' | 'failed') => void;
 }
 
 export const useScheduleStore = create<ScheduleState>((set, get) => ({
   scheduledPosts: [],
   activeFilter: 'all',
+  schedulerPaused: false,
   isLoading: false,
   isEditModalOpen: false,
   editingPost: null,
@@ -34,6 +42,39 @@ export const useScheduleStore = create<ScheduleState>((set, get) => ({
       set({ scheduledPosts: data.posts || [], isLoading: false });
     } catch {
       set({ isLoading: false });
+    }
+  },
+
+  loadSchedulerStatus: async () => {
+    try {
+      const data = await apiClient.getSchedulerStatus();
+      set({ schedulerPaused: Boolean(data.paused) });
+    } catch {
+      // ignore
+    }
+  },
+
+  pauseScheduler: async () => {
+    try {
+      const res = await apiClient.pauseScheduler();
+      set({ schedulerPaused: Boolean(res.paused) });
+      showToast('Auto-scheduler paused', 'info');
+      return true;
+    } catch {
+      showToast('Failed to pause auto-scheduler', 'error');
+      return false;
+    }
+  },
+
+  resumeScheduler: async () => {
+    try {
+      const res = await apiClient.resumeScheduler();
+      set({ schedulerPaused: Boolean(res.paused) });
+      showToast('Auto-scheduler resumed', 'success');
+      return true;
+    } catch {
+      showToast('Failed to resume auto-scheduler', 'error');
+      return false;
     }
   },
 
@@ -85,6 +126,42 @@ export const useScheduleStore = create<ScheduleState>((set, get) => ({
       return true;
     } catch (err: any) {
       showToast(err.response?.data?.detail || 'Failed to publish immediately', 'error');
+      return false;
+    }
+  },
+
+  pauseSchedule: async (scheduleId) => {
+    try {
+      await apiClient.pauseScheduledPost(scheduleId);
+      showToast('Scheduled post paused', 'info');
+      get().loadScheduledPosts();
+      return true;
+    } catch (err: any) {
+      showToast(err.response?.data?.detail || 'Failed to pause scheduled post', 'error');
+      return false;
+    }
+  },
+
+  resumeSchedule: async (scheduleId) => {
+    try {
+      await apiClient.resumeScheduledPost(scheduleId);
+      showToast('Scheduled post resumed', 'success');
+      get().loadScheduledPosts();
+      return true;
+    } catch (err: any) {
+      showToast(err.response?.data?.detail || 'Failed to resume scheduled post', 'error');
+      return false;
+    }
+  },
+
+  retrySchedule: async (scheduleId) => {
+    try {
+      await apiClient.retryScheduledPost(scheduleId);
+      showToast('Retrying scheduled post from failed stage...', 'info');
+      get().loadScheduledPosts();
+      return true;
+    } catch (err: any) {
+      showToast(err.response?.data?.detail || 'Failed to retry scheduled post', 'error');
       return false;
     }
   },
