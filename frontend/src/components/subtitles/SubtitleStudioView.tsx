@@ -22,6 +22,7 @@ import {
   FolderOpen,
   X,
   Copy,
+  Loader2,
 } from 'lucide-react';
 import { useSubtitleStore, STYLE_PRESETS } from '../../stores/useSubtitleStore';
 import { apiClient, showToast } from '../../api/client';
@@ -73,6 +74,7 @@ export const SubtitleStudioView: React.FC<SubtitleStudioViewProps> = ({ onBack }
     translateToEnglish,
     burnSubtitlesToVideo,
     burnGroupSubtitles,
+    cancelSubtitleJob,
     setOverlayValue,
     setOverlayPreset,
     setOverlayToPlayhead,
@@ -80,11 +82,6 @@ export const SubtitleStudioView: React.FC<SubtitleStudioViewProps> = ({ onBack }
     burnTextOverlay,
     isBurning,
     burnProgress,
-    currentClipProgress,
-    currentClipIndex,
-    totalClips,
-    currentClipName,
-    burnStageMsg,
   } = useSubtitleStore();
 
   const [overlayScope, setOverlayScope] = useState<'current' | 'folder'>('current');
@@ -235,27 +232,42 @@ export const SubtitleStudioView: React.FC<SubtitleStudioViewProps> = ({ onBack }
           </div>
         </div>
 
-        {/* Burn Actions */}
+        {/* Burn Actions (non-blocking background execution) */}
         <div className="flex items-center gap-2.5 self-end md:self-center">
+          {isBurning && (
+            <button
+              type="button"
+              className="px-3 py-2 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-rose-300 text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5"
+              onClick={() => cancelSubtitleJob()}
+              title="Cancel background subtitle burn"
+            >
+              <X className="w-3.5 h-3.5" />
+              <span>Cancel</span>
+            </button>
+          )}
           {isGroupMode ? (
             <button
               type="button"
-              className="px-5 py-2.5 rounded-xl bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-500 hover:to-indigo-500 text-white text-xs font-bold shadow-lg shadow-purple-500/25 transition-all cursor-pointer flex items-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
+              className="px-5 py-2.5 rounded-xl bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-500 hover:to-indigo-500 text-white text-xs font-bold shadow-lg shadow-purple-500/25 transition-all cursor-pointer flex items-center gap-2 disabled:opacity-60 disabled:cursor-not-allowed"
               onClick={() => burnGroupSubtitles()}
               disabled={isBurning || !clipName}
             >
-              <Layers className="w-4 h-4" />
-              <span>Mount All in Group ({groupClipsCount})</span>
+              {isBurning ? <Loader2 className="w-4 h-4 animate-spin" /> : <Layers className="w-4 h-4" />}
+              <span>
+                {isBurning ? `Rendering in Background (${burnProgress}%)...` : `Mount All in Group (${groupClipsCount})`}
+              </span>
             </button>
           ) : (
             <button
               type="button"
-              className="px-5 py-2.5 rounded-xl bg-gradient-to-r from-pink-600 to-rose-600 hover:from-pink-500 hover:to-rose-500 text-white text-xs font-bold shadow-lg shadow-pink-500/25 transition-all cursor-pointer flex items-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
+              className="px-5 py-2.5 rounded-xl bg-gradient-to-r from-pink-600 to-rose-600 hover:from-pink-500 hover:to-rose-500 text-white text-xs font-bold shadow-lg shadow-pink-500/25 transition-all cursor-pointer flex items-center gap-2 disabled:opacity-60 disabled:cursor-not-allowed"
               onClick={() => burnSubtitlesToVideo()}
               disabled={isBurning || !clipName}
             >
-              <Flame className="w-4 h-4" />
-              <span>Burn Subtitles to Video</span>
+              {isBurning ? <Loader2 className="w-4 h-4 animate-spin" /> : <Flame className="w-4 h-4" />}
+              <span>
+                {isBurning ? `Burning in Background (${burnProgress}%)...` : 'Burn Subtitles to Video'}
+              </span>
             </button>
           )}
         </div>
@@ -352,7 +364,7 @@ export const SubtitleStudioView: React.FC<SubtitleStudioViewProps> = ({ onBack }
                       : 'inline-block px-1'
                   }`}
                   style={{
-                    fontFamily: overlay.font_family || 'Arial Black',
+                    fontFamily: overlay.font_family || 'Outfit',
                     fontSize: `${Math.round(overlay.font_size * previewScale)}px`,
                     color: overlay.text_color,
                     textTransform: overlay.text_transform === 'uppercase' ? 'uppercase' : 'none',
@@ -390,7 +402,7 @@ export const SubtitleStudioView: React.FC<SubtitleStudioViewProps> = ({ onBack }
                 <div
                   className="inline-block px-3 py-1.5 rounded font-black tracking-wide leading-tight"
                   style={{
-                    fontFamily: style.font_family || 'Arial Black',
+                    fontFamily: style.font_family || 'Verdana',
                     fontSize: `${Math.round(style.font_size * previewScale)}px`,
                     color: style.text_color,
                     textTransform: style.uppercase ? 'uppercase' : 'none',
@@ -1418,55 +1430,6 @@ export const SubtitleStudioView: React.FC<SubtitleStudioViewProps> = ({ onBack }
                 <Flame className="w-4 h-4" />
                 <span>Confirm & Mount</span>
               </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Burn Progress Full-Screen Overlay */}
-      {isBurning && (
-        <div className="fixed inset-0 bg-slate-950/90 backdrop-blur-xl flex flex-col items-center justify-center p-6 text-center z-50 animate-in fade-in">
-          <div className="w-16 h-16 rounded-3xl bg-rose-500/15 border border-rose-500/30 flex items-center justify-center text-rose-400 mb-4 animate-bounce">
-            <Flame className="w-8 h-8" />
-          </div>
-          <h3 className="text-base font-bold text-white mb-1">
-            {totalClips > 1
-              ? `Mounting Subtitles (Reel ${currentClipIndex} of ${totalClips})`
-              : 'Burning Subtitles into 9:16 Video'}
-          </h3>
-          <p className="text-xs text-slate-300 max-w-md mb-5 font-mono truncate" title={burnStageMsg}>
-            {burnStageMsg}
-          </p>
-
-          <div className="w-80 max-w-full space-y-3">
-            {totalClips > 1 && (
-              <div>
-                <div className="flex justify-between text-xs font-mono text-rose-300 mb-1">
-                  <span className="truncate max-w-[200px]">
-                    {currentClipName || `Reel ${currentClipIndex}`}
-                  </span>
-                  <span className="font-bold">{currentClipProgress}%</span>
-                </div>
-                <div className="w-full h-2 rounded-full bg-slate-800 overflow-hidden border border-white/10">
-                  <div
-                    className="h-full rounded-full bg-rose-500 transition-all duration-300"
-                    style={{ width: `${Math.min(100, Math.max(5, currentClipProgress))}%` }}
-                  />
-                </div>
-              </div>
-            )}
-
-            <div>
-              <div className="flex justify-between text-xs font-mono text-slate-300 mb-1">
-                <span>{totalClips > 1 ? 'Overall Folder Progress' : 'Rendering Progress'}</span>
-                <span className="font-bold">{burnProgress}%</span>
-              </div>
-              <div className="w-full h-2.5 rounded-full bg-slate-800 overflow-hidden p-0.5 border border-white/10">
-                <div
-                  className="h-full rounded-full bg-gradient-to-r from-rose-500 via-purple-500 to-indigo-500 transition-all duration-300"
-                  style={{ width: `${Math.min(100, Math.max(5, burnProgress))}%` }}
-                />
-              </div>
             </div>
           </div>
         </div>

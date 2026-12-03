@@ -27,7 +27,23 @@ export interface JobProgress {
 
 export interface Job {
   id: string;
-  status: 'queued' | 'pending' | 'downloading' | 'slicing' | 'processing' | 'completed' | 'error' | 'failed' | 'cancelled';
+  kind?: 'video' | 'subtitle' | 'publish';
+  is_batch?: boolean;
+  batch_id?: string;
+  status:
+    | 'queued'
+    | 'pending'
+    | 'downloading'
+    | 'slicing'
+    | 'processing'
+    | 'uploading'
+    | 'running'
+    | 'paused_on_failure'
+    | 'partial'
+    | 'completed'
+    | 'error'
+    | 'failed'
+    | 'cancelled';
   progress: number;
   stage_msg: string;
   message?: string;
@@ -59,7 +75,8 @@ export interface Job {
 
 export interface SubtitleJob {
   job_id: string;
-  status: 'processing' | 'completed' | 'error' | string;
+  clip_name?: string;
+  status: 'processing' | 'completed' | 'error' | 'cancelled' | string;
   progress: number;
   current_clip_progress?: number;
   current_clip_index?: number;
@@ -73,6 +90,7 @@ export interface SubtitleJob {
   stage_msg?: string;
   results?: Array<{ clip: string; status: string; error?: string }>;
   error?: string;
+  created_at?: string;
 }
 
 export interface BatchPublishJob {
@@ -113,6 +131,7 @@ export interface ClipItem {
   part_number?: number;
   part_label?: string;
   folder_name: string;
+  folder_path?: string;
   folder_title: string;
   created_at?: string;
 }

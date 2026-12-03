@@ -67,6 +67,7 @@ DOWNLOAD_DIR = BASE_DIR / "downloads"
 SUBTITLE_JOBS_FILE = BASE_DIR / "subtitle_jobs.json"
 
 _subtitle_jobs: Dict[str, Dict[str, Any]] = {}
+_subtitle_cancel_events: Dict[str, threading.Event] = {}
 _sub_lock = threading.Lock()
 _sub_last_disk_flush: Dict[str, float] = {}
 
@@ -79,7 +80,7 @@ def _save_subtitle_job(job_doc: Dict[str, Any], force_disk: bool = False) -> Non
     with _sub_lock:
         _subtitle_jobs[job_id] = dict(job_doc)
         now = time.time()
-        is_terminal = job_doc.get("status") in ("completed", "error", "failed")
+        is_terminal = job_doc.get("status") in ("completed", "error", "failed", "cancelled")
         should_flush = force_disk or is_terminal or (now - _sub_last_disk_flush.get(job_id, 0.0) >= 2.0)
         if should_flush:
             _sub_last_disk_flush[job_id] = now
@@ -101,10 +102,32 @@ def _update_subtitle_job(job_id: str, force_disk: bool = False, **fields: Any) -
         job = _subtitle_jobs.get(job_id)
         if not job:
             return None
+        if job.get("status") == "cancelled":
+            return dict(job)
         job.update(fields)
         snapshot = dict(job)
     _save_subtitle_job(snapshot, force_disk=force_disk)
     return snapshot
+
+
+def _load_all_subtitle_jobs() -> List[Dict[str, Any]]:
+    """Load and merge disk + active in-memory subtitle jobs, sorted newest-first."""
+    merged: Dict[str, Dict[str, Any]] = {}
+    try:
+        from storage import read_json
+        disk_jobs = read_json(SUBTITLE_JOBS_FILE, {})
+        if isinstance(disk_jobs, dict):
+            for jid, jdoc in disk_jobs.items():
+                if isinstance(jdoc, dict):
+                    merged[jid] = dict(jdoc)
+    except Exception:
+        pass
+    with _sub_lock:
+        for jid, jdoc in _subtitle_jobs.items():
+            merged[jid] = dict(jdoc)
+    items = list(merged.values())
+    items.sort(key=lambda j: j.get("created_at") or "", reverse=True)
+    return items
 
 
 def _get_subtitle_job(job_id: str) -> Optional[Dict[str, Any]]:
@@ -128,18 +151,19 @@ def _get_subtitle_job(job_id: str) -> Optional[Dict[str, Any]]:
 def _normalize_subtitle_styles(raw_styles: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     """Normalize legacy/frontend subtitle style keys into a consistent dictionary."""
     styles = dict(raw_styles or {})
+    styles.setdefault("preset_name", "hormozi")
     styles.setdefault("highlight_mode", "active_word")
     hl_style = str(styles.get("highlight_style") or "pop").lower()
     styles["highlight_style"] = hl_style if hl_style in ("color", "pop", "pill") else "pop"
     styles.setdefault("words_per_screen", 3)
     styles.setdefault("text_color", styles.get("primary_color", "#FFFFFF"))
     styles.setdefault("primary_color", styles.get("text_color", "#FFFFFF"))
-    styles.setdefault("font_name", styles.get("font_family", "Arial Black"))
-    styles.setdefault("font_family", styles.get("font_name", "Arial Black"))
-    styles.setdefault("outline_width", 3.0)
-    styles.setdefault("font_size", 48)
+    styles.setdefault("font_name", styles.get("font_family", "Verdana"))
+    styles.setdefault("font_family", styles.get("font_name", "Verdana"))
+    styles.setdefault("outline_width", 0.0)
+    styles.setdefault("font_size", 64)
     styles.setdefault("shadow_depth", 1.5)
-    styles.setdefault("highlight_color", "#FACC15")
+    styles.setdefault("highlight_color", "#4B9FF5")
     if "uppercase" in styles:
         is_upper = bool(styles["uppercase"])
         explicit_tf = str(styles.get("text_transform") or "").lower()
@@ -153,8 +177,8 @@ def _normalize_subtitle_styles(raw_styles: Optional[Dict[str, Any]]) -> Dict[str
     else:
         styles["uppercase"] = True
         styles["text_transform"] = "uppercase"
-    styles.setdefault("position_percent", int(round((1.0 - float(styles.get("margin_v", 320)) / 1920) * 100)))
-    styles.setdefault("margin_v", int(round(1920 * (1.0 - float(styles.get("position_percent", 83)) / 100.0))))
+    styles.setdefault("position_percent", int(round((1.0 - float(styles.get("margin_v", 403)) / 1920) * 100)))
+    styles.setdefault("margin_v", int(round(1920 * (1.0 - float(styles.get("position_percent", 79)) / 100.0))))
     return styles
 
 
@@ -791,6 +815,8 @@ def burn_subtitles_for_clip_endpoint(clip_name: str, payload: SubtitleBurnReques
         output_clip = input_clip.with_name(f"{clean_stem}_subtitled.mp4")
 
     job_id = uuid.uuid4().hex
+    cancel_ev = threading.Event()
+    _subtitle_cancel_events[job_id] = cancel_ev
     job_doc = {
         "job_id": job_id,
         "clip_name": input_clip.name,
@@ -805,11 +831,13 @@ def burn_subtitles_for_clip_endpoint(clip_name: str, payload: SubtitleBurnReques
         "results": [],
         "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
     }
-    _save_subtitle_job(job_doc)
+    _save_subtitle_job(job_doc, force_disk=True)
 
     def _run_single_burn():
         try:
             def _on_single_clip_progress(p_sec: float, t_sec: float):
+                if cancel_ev.is_set():
+                    return
                 sub_pct = min(1.0, p_sec / max(t_sec, 1.0))
                 c_pct = int(sub_pct * 100)
                 insider = f"Mounting subtitles to {input_clip.name}: {int(p_sec)}s/{int(t_sec)}s ({c_pct}%)"
@@ -831,7 +859,11 @@ def burn_subtitles_for_clip_endpoint(clip_name: str, payload: SubtitleBurnReques
                 style=styles,
                 overlays=payload.overlays or [],
                 progress_callback=_on_single_clip_progress,
+                cancel_event=cancel_ev,
             )
+
+            if cancel_ev.is_set():
+                return
 
             if payload.replace_original:
                 safe_replace_file(output_clip, input_clip)
@@ -866,14 +898,25 @@ def burn_subtitles_for_clip_endpoint(clip_name: str, payload: SubtitleBurnReques
                     output_clip.unlink(missing_ok=True)
                 except Exception:
                     pass
-            _update_subtitle_job(
-                job_id,
-                force_disk=True,
-                status="error",
-                error=str(exc),
-                message=f"Burning failed: {exc}",
-                stage_msg=f"Burning failed: {exc}",
-            )
+            if cancel_ev.is_set():
+                _update_subtitle_job(
+                    job_id,
+                    force_disk=True,
+                    status="cancelled",
+                    message="Subtitle burn cancelled by user",
+                    stage_msg="Subtitle burn cancelled by user",
+                )
+            else:
+                _update_subtitle_job(
+                    job_id,
+                    force_disk=True,
+                    status="error",
+                    error=str(exc),
+                    message=f"Burning failed: {exc}",
+                    stage_msg=f"Burning failed: {exc}",
+                )
+        finally:
+            _subtitle_cancel_events.pop(job_id, None)
 
     threading.Thread(target=_run_single_burn, daemon=True).start()
 
@@ -942,7 +985,11 @@ def _process_group_subtitle_job(
     completed_flags = [False] * total
     results_slots: list[Optional[Dict[str, Any]]] = [None] * total
 
+    cancel_ev = _subtitle_cancel_events.get(job_id)
+
     def _process_single_group_clip(idx: int, clip_file: Path) -> None:
+        if cancel_ev and cancel_ev.is_set():
+            return
         rel_clip_path = str(clip_file.relative_to(CLIPS_DIR)).replace("\\", "/")
         try:
             cues = []
@@ -1056,7 +1103,13 @@ def _process_group_subtitle_job(
                     style=merged_styles,
                     overlays=overlays,
                     progress_callback=_on_group_clip_progress,
+                    cancel_event=cancel_ev,
                 )
+
+                if cancel_ev and cancel_ev.is_set():
+                    if temp_output.exists():
+                        temp_output.unlink(missing_ok=True)
+                    return
 
                 if replace_original:
                     safe_replace_file(temp_output, clip_file)
@@ -1100,26 +1153,41 @@ def _process_group_subtitle_job(
             **({"current_clip_progress": 100} if done_count == total else {}),
         )
 
-    with ThreadPoolExecutor(max_workers=max_workers) as pool:
-        futures = [pool.submit(_process_single_group_clip, idx, clip_file) for idx, clip_file in enumerate(clips)]
-        for fut in futures:
-            fut.result()
+    try:
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            futures = [pool.submit(_process_single_group_clip, idx, clip_file) for idx, clip_file in enumerate(clips)]
+            for fut in futures:
+                fut.result()
 
-    processed = sum(1 for r in results_slots if r and r.get("status") == "success")
-    results = [r for r in results_slots if r is not None]
+        processed = sum(1 for r in results_slots if r and r.get("status") == "success")
+        results = [r for r in results_slots if r is not None]
 
-    done_msg = f"Successfully mounted subtitles to {processed} of {total} reels in '{target_folder.name}'!"
-    _update_subtitle_job(
-        job_id,
-        force_disk=True,
-        status="completed",
-        processed_clips=processed,
-        results=results,
-        progress=100,
-        current_clip_progress=100,
-        message=done_msg,
-        stage_msg=done_msg,
-    )
+        if cancel_ev and cancel_ev.is_set():
+            _update_subtitle_job(
+                job_id,
+                force_disk=True,
+                status="cancelled",
+                processed_clips=processed,
+                results=results,
+                message=f"Cancelled after {processed} of {total} reels.",
+                stage_msg=f"Cancelled after {processed} of {total} reels.",
+            )
+            return
+
+        done_msg = f"Successfully mounted subtitles to {processed} of {total} reels in '{target_folder.name}'!"
+        _update_subtitle_job(
+            job_id,
+            force_disk=True,
+            status="completed",
+            processed_clips=processed,
+            results=results,
+            progress=100,
+            current_clip_progress=100,
+            message=done_msg,
+            stage_msg=done_msg,
+        )
+    finally:
+        _subtitle_cancel_events.pop(job_id, None)
 
 
 @router.post("/groups/{folder_path:path}/subtitles/burn")
@@ -1129,8 +1197,14 @@ def burn_subtitles_for_group_endpoint(folder_path: str, payload: GroupSubtitleBu
     and save those reels (replacing the existing clips).
     Runs as a tracked background job.
     """
-    unquoted = urllib.parse.unquote(folder_path).replace("\\", "/").strip("/")
-    target_folder = resolve_safe_subpath(CLIPS_DIR, unquoted)
+    unquoted = urllib.parse.unquote(urllib.parse.unquote(folder_path)).replace("\\", "/").strip("/")
+    if not unquoted:
+        raise HTTPException(status_code=400, detail="Missing 'folder_path' for group subtitle burn.")
+
+    if unquoted == "General":
+        target_folder = (CLIPS_DIR / "my_clips") if (CLIPS_DIR / "my_clips").is_dir() else CLIPS_DIR
+    else:
+        target_folder = resolve_safe_subpath(CLIPS_DIR, unquoted)
     if not target_folder or not target_folder.is_dir():
         safe_target_name = Path(unquoted).name
         target_folder = None
@@ -1155,6 +1229,7 @@ def burn_subtitles_for_group_endpoint(folder_path: str, payload: GroupSubtitleBu
         raise HTTPException(status_code=400, detail=f"No video clips found in '{target_folder.name}'.")
 
     job_id = uuid.uuid4().hex
+    _subtitle_cancel_events[job_id] = threading.Event()
     job_doc = {
         "job_id": job_id,
         "folder_path": unquoted,
@@ -1169,7 +1244,7 @@ def burn_subtitles_for_group_endpoint(folder_path: str, payload: GroupSubtitleBu
         "error": None,
         "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
     }
-    _save_subtitle_job(job_doc)
+    _save_subtitle_job(job_doc, force_disk=True)
 
     # Launch background thread
     t = threading.Thread(
@@ -1188,13 +1263,92 @@ def burn_subtitles_for_group_endpoint(folder_path: str, payload: GroupSubtitleBu
     }
 
 
+@router.get("/subtitle-jobs")
+def list_subtitle_jobs():
+    """List active and recent subtitle burning jobs sorted newest-first."""
+    return {"jobs": _load_all_subtitle_jobs()}
+
+
+@router.delete("/subtitle-jobs/completed")
+def clear_completed_subtitle_jobs():
+    """Remove all finished, failed, or cancelled subtitle jobs from memory and disk."""
+    terminal_statuses = {"completed", "error", "failed", "cancelled"}
+    removed = 0
+    with _sub_lock:
+        to_remove = [
+            jid for jid, jdoc in _subtitle_jobs.items()
+            if jdoc.get("status") in terminal_statuses
+        ]
+        for jid in to_remove:
+            _subtitle_jobs.pop(jid, None)
+            _sub_last_disk_flush.pop(jid, None)
+            removed += 1
+
+    try:
+        from storage import update_json
+        def _prune(data: dict) -> dict:
+            for k in [k for k, v in data.items() if isinstance(v, dict) and v.get("status") in terminal_statuses]:
+                data.pop(k, None)
+            return data
+        update_json(SUBTITLE_JOBS_FILE, _prune, {})
+    except Exception:
+        pass
+
+    return {"success": True, "removed": removed}
+
+
 @router.get("/subtitle-jobs/{job_id}")
 def get_subtitle_job_status(job_id: str):
-    """Get live progress status of a group subtitle burning job."""
+    """Get live progress status of a subtitle burning job."""
     job = _get_subtitle_job(job_id)
     if not job:
         raise HTTPException(status_code=404, detail="Subtitle job not found.")
     return job
+
+
+@router.post("/subtitle-jobs/{job_id}/cancel")
+def cancel_subtitle_job(job_id: str):
+    """Signal cooperative cancellation for an active subtitle burning job."""
+    job = _get_subtitle_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Subtitle job not found.")
+
+    cancel_ev = _subtitle_cancel_events.get(job_id)
+    if cancel_ev:
+        cancel_ev.set()
+
+    with _sub_lock:
+        if job_id not in _subtitle_jobs:
+            _subtitle_jobs[job_id] = dict(job)
+        _subtitle_jobs[job_id]["status"] = "cancelled"
+        _subtitle_jobs[job_id]["message"] = "Subtitle burn cancelled by user"
+        _subtitle_jobs[job_id]["stage_msg"] = "Subtitle burn cancelled by user"
+        snapshot = dict(_subtitle_jobs[job_id])
+    _save_subtitle_job(snapshot, force_disk=True)
+
+    return {"success": True, "job": snapshot}
+
+
+@router.delete("/subtitle-jobs/{job_id}")
+def delete_subtitle_job(job_id: str):
+    """Delete a subtitle job record cleanly."""
+    with _sub_lock:
+        existed = job_id in _subtitle_jobs
+        _subtitle_jobs.pop(job_id, None)
+        _sub_last_disk_flush.pop(job_id, None)
+    _subtitle_cancel_events.pop(job_id, None)
+
+    try:
+        from storage import update_json
+        def _del(data: dict) -> dict:
+            if job_id in data:
+                data.pop(job_id, None)
+            return data
+        update_json(SUBTITLE_JOBS_FILE, _del, {})
+    except Exception:
+        pass
+
+    return {"success": True, "deleted": existed}
 
 
 @router.get("/clips/{clip_name:path}/subtitles/download")

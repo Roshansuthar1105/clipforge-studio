@@ -1077,6 +1077,29 @@ def _update_clip_caption_metadata(clip_file: Path, cues: List[Dict[str, Any]], s
         pass
 
 
+def _apply_default_subtitle_styles(raw_styles: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Populate missing subtitle style fields with ClipForge's default Hormozi preset values."""
+    styles = dict(raw_styles) if isinstance(raw_styles, dict) else {}
+    styles.setdefault("preset_name", "hormozi")
+    styles.setdefault("highlight_mode", "active_word")
+    styles.setdefault("highlight_style", "pop")
+    styles.setdefault("words_per_screen", 3)
+    styles.setdefault("font_family", "Verdana")
+    styles.setdefault("font_size", 64)
+    styles.setdefault("primary_color", "#FFFFFF")
+    styles.setdefault("text_color", styles.get("primary_color", "#FFFFFF"))
+    styles.setdefault("highlight_color", "#4B9FF5")
+    styles.setdefault("outline_color", "#000000")
+    styles.setdefault("outline_width", 0)
+    styles.setdefault("shadow_depth", 1.5)
+    styles.setdefault("text_transform", "uppercase")
+    styles.setdefault("uppercase", True)
+    styles.setdefault("position_preset", "safe")
+    styles.setdefault("position_percent", 79)
+    styles.setdefault("margin_v", 403)
+    return styles
+
+
 def get_clip_subtitles(clip_name: str) -> Dict[str, Any]:
     """
     Get subtitle cues for a specific clip:
@@ -1155,17 +1178,7 @@ def get_clip_subtitles(clip_name: str) -> Dict[str, Any]:
                         cues = create_voice_synced_word_chunks(cues, max_words=3)
                         saved["cues"] = cues
 
-                    styles = saved.get("styles", {})
-                    styles.setdefault("highlight_mode", "active_word")
-                    styles.setdefault("words_per_screen", 3)
-                    styles.setdefault("font_family", "Montserrat")
-                    styles.setdefault("font_size", 48)
-                    styles.setdefault("primary_color", "#FFFFFF")
-                    styles.setdefault("highlight_color", "#FACC15")
-                    styles.setdefault("outline_color", "#000000")
-                    styles.setdefault("outline_width", 0.5)
-                    styles.setdefault("text_transform", "uppercase")
-                    styles.setdefault("margin_v", 320)
+                    styles = _apply_default_subtitle_styles(saved.get("styles"))
                     saved["cues"] = cues
                     saved["styles"] = styles
                     saved["caption"] = " ".join([c.get("text", "").strip() for c in cues if c.get("text", "").strip()])
@@ -1251,17 +1264,7 @@ def get_clip_subtitles(clip_name: str) -> Dict[str, Any]:
             if any(has_devanagari_characters(c.get("text", "")) for c in cues) or str(parent_transcript.get("language", "")).lower() in ("hi", "hindi", "urdu", "pa", "mr", "gu", "bn"):
                 cues = convert_cues_to_hinglish(cues)
 
-            styles = (meta or {}).get("styles", {})
-            styles.setdefault("highlight_mode", "active_word")
-            styles.setdefault("words_per_screen", 3)
-            styles.setdefault("font_family", "Montserrat")
-            styles.setdefault("font_size", 48)
-            styles.setdefault("primary_color", "#FFFFFF")
-            styles.setdefault("highlight_color", "#FACC15")
-            styles.setdefault("outline_color", "#000000")
-            styles.setdefault("outline_width", 0.5)
-            styles.setdefault("text_transform", "uppercase")
-            styles.setdefault("margin_v", 320)
+            styles = _apply_default_subtitle_styles((meta or {}).get("styles"))
 
             full_caption = " ".join([c.get("text", "").strip() for c in cues if c.get("text", "").strip()])
             save_clip_subtitles(clip_name, {"cues": cues, "styles": styles})
@@ -1291,17 +1294,7 @@ def get_clip_subtitles(clip_name: str) -> Dict[str, Any]:
             if is_indic or any(has_devanagari_characters(c.get("text", "")) for c in cues):
                 cues = convert_cues_to_hinglish(cues)
 
-            styles = (meta or {}).get("styles", {})
-            styles.setdefault("highlight_mode", "active_word")
-            styles.setdefault("words_per_screen", 3)
-            styles.setdefault("font_family", "Montserrat")
-            styles.setdefault("font_size", 48)
-            styles.setdefault("primary_color", "#FFFFFF")
-            styles.setdefault("highlight_color", "#FACC15")
-            styles.setdefault("outline_color", "#000000")
-            styles.setdefault("outline_width", 0.5)
-            styles.setdefault("text_transform", "uppercase")
-            styles.setdefault("margin_v", 320)
+            styles = _apply_default_subtitle_styles((meta or {}).get("styles"))
 
             # Persist to disk so subsequent loads are instant
             full_caption = " ".join([c.get("text", "").strip() for c in cues if c.get("text", "").strip()])
@@ -1349,17 +1342,7 @@ def get_clip_subtitles(clip_name: str) -> Dict[str, Any]:
         if any(has_devanagari_characters(c.get("text", "")) for c in cues) or str(transcript.get("language", "")).lower() in ("hi", "hindi", "urdu", "pa", "mr", "gu", "bn"):
             cues = convert_cues_to_hinglish(cues)
 
-        styles = (meta or {}).get("styles", {})
-        styles.setdefault("highlight_mode", "active_word")
-        styles.setdefault("words_per_screen", 3)
-        styles.setdefault("font_family", "Montserrat")
-        styles.setdefault("font_size", 48)
-        styles.setdefault("primary_color", "#FFFFFF")
-        styles.setdefault("highlight_color", "#FACC15")
-        styles.setdefault("outline_color", "#000000")
-        styles.setdefault("outline_width", 0.5)
-        styles.setdefault("text_transform", "uppercase")
-        styles.setdefault("margin_v", 320)
+        styles = _apply_default_subtitle_styles((meta or {}).get("styles"))
 
         # Cache sliced subtitles to disk
         full_caption = " ".join([c.get("text", "").strip() for c in cues if c.get("text", "").strip()])
@@ -1374,9 +1357,7 @@ def get_clip_subtitles(clip_name: str) -> Dict[str, Any]:
             "has_groq_key": bool(get_groq_api_key())
         }
 
-    styles = (meta or {}).get("styles", {})
-    styles.setdefault("highlight_mode", "active_word")
-    styles.setdefault("words_per_screen", 3)
+    styles = _apply_default_subtitle_styles((meta or {}).get("styles"))
     return {
         "cues": [],
         "styles": styles,

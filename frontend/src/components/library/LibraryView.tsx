@@ -312,7 +312,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                           className="px-3 py-1.5 rounded-xl bg-indigo-500/10 hover:bg-indigo-500/20 border border-indigo-500/30 text-xs font-bold text-indigo-300 transition-all cursor-pointer flex items-center gap-1.5"
                           onClick={() =>
                             onOpenSubtitleStudio(group.clips[0]?.name || '', group.clips[0]?.url || '', {
-                              folderPath: group.folderName,
+                              folderPath: group.clips[0]?.folder_path || group.folderName,
                               count: group.clips.length,
                             })
                           }

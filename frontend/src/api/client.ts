@@ -203,6 +203,33 @@ export const apiClient = {
     const res = await api.get(`/publish/status/${encodeURIComponent(jobId)}`);
     return res.data;
   },
+  async getActivePublishJobs(): Promise<{ jobs: any[] }> {
+    const res = await api.get('/publish/jobs');
+    return res.data;
+  },
+  async cancelPublishJob(id: string, isBatch?: boolean): Promise<{ success: boolean; job?: any }> {
+    const path = isBatch
+      ? `/publish/batch/${encodeURIComponent(id)}/cancel`
+      : `/publish/${encodeURIComponent(id)}/cancel`;
+    const res = await api.post(path);
+    return res.data;
+  },
+  async deletePublishJob(id: string): Promise<{ success: boolean }> {
+    const res = await api.delete(`/publish/jobs/${encodeURIComponent(id)}`);
+    return res.data;
+  },
+  async clearCompletedPublishJobs(): Promise<{ success: boolean; removed?: number }> {
+    const res = await api.delete('/publish/jobs/completed');
+    return res.data;
+  },
+  async retryBatchPublishJob(batchId: string): Promise<BatchPublishJob> {
+    const res = await api.post(`/publish/batch/${encodeURIComponent(batchId)}/retry`);
+    return res.data;
+  },
+  async skipBatchPublishJob(batchId: string): Promise<BatchPublishJob> {
+    const res = await api.post(`/publish/batch/${encodeURIComponent(batchId)}/skip`);
+    return res.data;
+  },
   async getPublishHistory(): Promise<{ history: PublishRecord[] }> {
     const res = await api.get('/publish/history');
     return res.data;
@@ -281,6 +308,22 @@ export const apiClient = {
       data.stage_msg = data.stage_msg || data.message || '';
     }
     return data;
+  },
+  async getSubtitleJobs(): Promise<{ jobs: SubtitleJob[] }> {
+    const res = await api.get('/api/subtitles/subtitle-jobs');
+    return res.data;
+  },
+  async cancelSubtitleJob(jobId: string): Promise<{ success: boolean }> {
+    const res = await api.post(`/api/subtitles/subtitle-jobs/${encodeURIComponent(jobId)}/cancel`);
+    return res.data;
+  },
+  async deleteSubtitleJob(jobId: string): Promise<{ success: boolean }> {
+    const res = await api.delete(`/api/subtitles/subtitle-jobs/${encodeURIComponent(jobId)}`);
+    return res.data;
+  },
+  async clearCompletedSubtitleJobs(): Promise<{ success: boolean; removed: number }> {
+    const res = await api.delete('/api/subtitles/subtitle-jobs/completed');
+    return res.data;
   },
 
   // ----------------------------------------------------

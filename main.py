@@ -844,16 +844,23 @@ def process_job(job_id: str, request: ClipRequest, cancel_event: Optional[thread
                 logger.warning("Pre-clipping parent transcription failed (%s), will slice/transcribe per clip", tr_err)
 
         default_sub_styles = {
-            "font_family": "Montserrat",
-            "font_size": 48,
+            "preset_name": "hormozi",
+            "font_family": "Verdana",
+            "font_size": 64,
             "primary_color": "#FFFFFF",
-            "highlight_color": "#FACC15",
+            "text_color": "#FFFFFF",
+            "highlight_color": "#4B9FF5",
+            "highlight_style": "pop",
             "outline_color": "#000000",
-            "outline_width": 0.5,
+            "outline_width": 0.0,
+            "shadow_depth": 1.5,
             "text_transform": "uppercase",
+            "uppercase": True,
             "highlight_mode": "active_word",
             "words_per_screen": 3,
-            "margin_v": 320,
+            "position_preset": "safe",
+            "position_percent": 79,
+            "margin_v": 403,
         }
 
         source_has_audio = has_audio_stream(source_path)

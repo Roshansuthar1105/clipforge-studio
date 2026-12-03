@@ -1,7 +1,13 @@
 import { create } from 'zustand';
 import type { SubtitleCue, SubtitleStyle, SubtitleWord, TextOverlayConfig } from '../types';
 import { apiClient, showToast } from '../api/client';
-import { escapeRegExp, normalizeSubtitleStyle, normalizeWordTimings, syncCueWords } from '../utils/clipUtils';
+import {
+  escapeRegExp,
+  extractFolderPathFromClipUrl,
+  normalizeSubtitleStyle,
+  normalizeWordTimings,
+  syncCueWords,
+} from '../utils/clipUtils';
 
 let activeSubtitlePollTimer: ReturnType<typeof setInterval> | null = null;
 function clearSubtitlePollTimer() {
@@ -11,17 +17,36 @@ function clearSubtitlePollTimer() {
   }
 }
 
+const ACTIVE_SUBTITLE_JOB_KEY = 'clipforge_active_subtitle_job';
+function persistActiveSubtitleJobId(jobId: string | null) {
+  try {
+    if (jobId) {
+      localStorage.setItem(ACTIVE_SUBTITLE_JOB_KEY, jobId);
+    } else {
+      localStorage.removeItem(ACTIVE_SUBTITLE_JOB_KEY);
+    }
+  } catch {}
+}
+
+function getPersistedSubtitleJobId(): string | null {
+  try {
+    return localStorage.getItem(ACTIVE_SUBTITLE_JOB_KEY);
+  } catch {
+    return null;
+  }
+}
+
 export const STYLE_PRESETS: Record<string, Partial<SubtitleStyle>> = {
   hormozi: {
     preset_name: 'hormozi',
-    font_family: 'Arial Black',
-    font_size: 48,
+    font_family: 'Verdana',
+    font_size: 64,
     text_color: '#FFFFFF',
     primary_color: '#FFFFFF',
-    highlight_color: '#FACC15', // Vibrant Yellow
+    highlight_color: '#4B9FF5',
     highlight_style: 'pop',
     outline_color: '#000000',
-    outline_width: 3,
+    outline_width: 0,
     shadow_depth: 1.5,
     uppercase: true,
   },
@@ -81,19 +106,19 @@ export const STYLE_PRESETS: Record<string, Partial<SubtitleStyle>> = {
 
 export const DEFAULT_STYLE: SubtitleStyle = {
   preset_name: 'hormozi',
-  font_family: 'Arial Black',
-  font_size: 48,
+  font_family: 'Verdana',
+  font_size: 64,
   text_color: '#FFFFFF',
   primary_color: '#FFFFFF',
-  highlight_color: '#FACC15',
+  highlight_color: '#4B9FF5',
   highlight_mode: 'active_word',
   highlight_style: 'pop',
   outline_color: '#000000',
-  outline_width: 3,
+  outline_width: 0,
   shadow_depth: 1.5,
   position_preset: 'safe',
-  position_percent: 83,
-  position_y: 1594, // 83% of 1920
+  position_percent: 79,
+  position_y: 1517, // 79% of 1920
   uppercase: true,
   text_transform: 'uppercase',
   words_per_screen: 3,
@@ -104,16 +129,16 @@ export const DEFAULT_OVERLAY: TextOverlayConfig = {
   start_time: 0,
   end_time: 0,
   apply_to_whole: true,
-  position_preset: 'top',
-  position_y_pct: 14,
+  position_preset: 'safe_top',
+  position_y_pct: 16,
   alignment: 'center',
-  font_family: 'Arial Black',
-  font_size: 52,
+  font_family: 'Outfit',
+  font_size: 64,
   text_color: '#FFFFFF',
   text_transform: 'uppercase',
   outline_color: '#000000',
-  outline_width: 5,
-  box_style: 'box',
+  outline_width: 0,
+  box_style: 'none',
   box_color: '#000000',
   box_opacity: 0.65,
 };
@@ -158,6 +183,8 @@ interface SubtitleState {
   setIsPlaying: (playing: boolean) => void;
   toggleSafeZones: () => void;
   setActiveTab: (tab: 'bulk' | 'cues' | 'overlay') => void;
+  startSubtitleJobPolling: (jobId: string, jobLabel?: string) => void;
+  cancelSubtitleJob: () => Promise<boolean>;
   dismissSubtitleJob: () => void;
 
   setOverlayValue: (key: keyof TextOverlayConfig, val: any) => void;
@@ -203,7 +230,9 @@ export const useSubtitleStore = create<SubtitleState>((set, get) => ({
   clipName: savedClipData?.clipName || '',
   clipUrl: savedClipData?.clipUrl || '',
   isGroupMode: Boolean(savedClipData?.folderPath),
-  folderPath: savedClipData?.folderPath || '',
+  folderPath:
+    savedClipData?.folderPath ||
+    extractFolderPathFromClipUrl(savedClipData?.clipUrl || ''),
   groupClipsCount: savedClipData?.groupClipsCount || 0,
 
   cues: [],
@@ -226,12 +255,13 @@ export const useSubtitleStore = create<SubtitleState>((set, get) => ({
   currentClipIndex: 1,
   totalClips: 1,
   currentClipName: '',
-  activeSubtitleJobId: null,
+  activeSubtitleJobId: getPersistedSubtitleJobId(),
   activeSubtitleJobName: null,
   burnStageMsg: '',
 
   dismissSubtitleJob: () => {
     clearSubtitlePollTimer();
+    persistActiveSubtitleJobId(null);
     set({
       activeSubtitleJobId: null,
       activeSubtitleJobName: null,
@@ -242,14 +272,106 @@ export const useSubtitleStore = create<SubtitleState>((set, get) => ({
     });
   },
 
+  cancelSubtitleJob: async () => {
+    const targetId = get().activeSubtitleJobId;
+    if (!targetId) return false;
+    try {
+      await apiClient.cancelSubtitleJob(targetId);
+      clearSubtitlePollTimer();
+      persistActiveSubtitleJobId(null);
+      set({
+        isBurning: false,
+        activeSubtitleJobId: null,
+        activeSubtitleJobName: null,
+        burnProgress: 0,
+        currentClipProgress: 0,
+        burnStageMsg: 'Subtitle burn cancelled.',
+      });
+      showToast('Subtitle burn cancelled.', 'warning');
+      window.dispatchEvent(new CustomEvent('clipforge:refresh-jobs'));
+      return true;
+    } catch {
+      showToast('Failed to cancel subtitle job', 'error');
+      return false;
+    }
+  },
+
+  startSubtitleJobPolling: (jobId: string, jobLabel?: string) => {
+    clearSubtitlePollTimer();
+    persistActiveSubtitleJobId(jobId);
+    set((state) => ({
+      activeSubtitleJobId: jobId,
+      activeSubtitleJobName: jobLabel || state.activeSubtitleJobName || 'Subtitle Burn',
+      isBurning: true,
+    }));
+
+    let errorStreak = 0;
+    const pollOnce = async () => {
+      try {
+        const job = await apiClient.getSubtitleJob(jobId);
+        errorStreak = 0;
+        const jobTitle = job.folder_name || job.clip_name || job.current_clip || jobLabel || 'Subtitle Burn';
+        const isGroup = (job.total_clips || 1) > 1;
+        set({
+          burnProgress: job.progress || 0,
+          currentClipProgress: job.current_clip_progress ?? job.progress ?? 0,
+          currentClipIndex: job.current_clip_index || 1,
+          totalClips: job.total_clips || 1,
+          currentClipName: job.current_clip || job.clip_name || '',
+          activeSubtitleJobName: jobTitle,
+          burnStageMsg: job.stage_msg || job.message || `Mounting subtitles to ${jobTitle}...`,
+        });
+
+        if (job.status === 'completed') {
+          clearSubtitlePollTimer();
+          persistActiveSubtitleJobId(null);
+          set({ isBurning: false, burnProgress: 100, currentClipProgress: 100, burnStageMsg: job.stage_msg || 'Done!' });
+          showToast(
+            isGroup
+              ? `Subtitles mounted to all reels in '${jobTitle}'!`
+              : 'Subtitles & text overlay burned into video successfully!',
+            'success'
+          );
+          if (!isGroup && get().clipUrl && (!job.clip_name || get().clipName === job.clip_name)) {
+            set((state) => ({ clipUrl: `${state.clipUrl.split('?')[0]}?t=${Date.now()}` }));
+          }
+          window.dispatchEvent(new CustomEvent('clipforge:refresh-library'));
+          window.dispatchEvent(new CustomEvent('clipforge:refresh-jobs'));
+        } else if (job.status === 'cancelled') {
+          clearSubtitlePollTimer();
+          persistActiveSubtitleJobId(null);
+          set({ isBurning: false, activeSubtitleJobId: null, burnProgress: 0 });
+          window.dispatchEvent(new CustomEvent('clipforge:refresh-jobs'));
+        } else if (job.status === 'error' || job.status === 'failed') {
+          clearSubtitlePollTimer();
+          persistActiveSubtitleJobId(null);
+          set({ isBurning: false });
+          showToast(job.error || 'Subtitle burn failed', 'error');
+          window.dispatchEvent(new CustomEvent('clipforge:refresh-jobs'));
+        }
+      } catch (err: any) {
+        errorStreak += 1;
+        if (err?.response?.status === 404 || errorStreak >= 5) {
+          clearSubtitlePollTimer();
+          persistActiveSubtitleJobId(null);
+          set({ isBurning: false, activeSubtitleJobId: null });
+        }
+      }
+    };
+
+    void pollOnce();
+    activeSubtitlePollTimer = setInterval(pollOnce, 1000);
+  },
+
   openSubtitleStudio: async (clipName, clipUrl, groupOptions) => {
+    const resolvedFolder = groupOptions?.folderPath || extractFolderPathFromClipUrl(clipUrl);
     try {
       sessionStorage.setItem(
         'clipforge_active_subtitle_clip',
         JSON.stringify({
           clipName,
           clipUrl,
-          folderPath: groupOptions?.folderPath || '',
+          folderPath: resolvedFolder,
           groupClipsCount: groupOptions?.count || 0,
         })
       );
@@ -260,7 +382,7 @@ export const useSubtitleStore = create<SubtitleState>((set, get) => ({
       clipName,
       clipUrl,
       isGroupMode: !!groupOptions,
-      folderPath: groupOptions?.folderPath || '',
+      folderPath: resolvedFolder,
       groupClipsCount: groupOptions?.count || 0,
       currentTime: 0,
       isPlaying: false,
@@ -728,16 +850,16 @@ export const useSubtitleStore = create<SubtitleState>((set, get) => ({
   },
 
   burnSubtitlesToVideo: async () => {
-    const { clipName, cues, style, overlay } = get();
+    const { clipName, cues, style, overlay, startSubtitleJobPolling } = get();
     set({
       isBurning: true,
-      burnProgress: 10,
-      currentClipProgress: 10,
+      burnProgress: 5,
+      currentClipProgress: 5,
       currentClipIndex: 1,
       totalClips: 1,
       currentClipName: clipName,
       activeSubtitleJobName: clipName,
-      burnStageMsg: `Mounting subtitles to ${clipName}...`,
+      burnStageMsg: `Starting background subtitle burn for ${clipName}...`,
     });
     try {
       const overlays = overlay.text.trim() ? [overlay] : [];
@@ -747,45 +869,16 @@ export const useSubtitleStore = create<SubtitleState>((set, get) => ({
         showToast('Subtitles & text overlay burned into video successfully!', 'success');
         set((state) => ({ clipUrl: `${state.clipUrl.split('?')[0]}?t=${Date.now()}` }));
         window.dispatchEvent(new CustomEvent('clipforge:refresh-library'));
+        window.dispatchEvent(new CustomEvent('clipforge:refresh-jobs'));
         return true;
       }
 
-      const jobId = res.job_id;
-      set({ activeSubtitleJobId: jobId, burnProgress: 15, currentClipProgress: 15 });
-
-      // Poll subtitle job
-      clearSubtitlePollTimer();
-      activeSubtitlePollTimer = setInterval(async () => {
-        try {
-          const job = await apiClient.getSubtitleJob(jobId);
-          set({
-            burnProgress: job.progress || 0,
-            currentClipProgress: job.current_clip_progress || job.progress || 0,
-            currentClipIndex: job.current_clip_index || 1,
-            totalClips: job.total_clips || 1,
-            currentClipName: job.current_clip || clipName,
-            burnStageMsg: job.stage_msg || job.message || `Mounting subtitles to ${clipName}...`,
-          });
-
-          if (job.status === 'completed') {
-            clearSubtitlePollTimer();
-            set({ isBurning: false, burnProgress: 100, currentClipProgress: 100, burnStageMsg: 'Done!' });
-            showToast('Subtitles & text overlay burned into video successfully!', 'success');
-            // Refresh video preview
-            set((state) => ({ clipUrl: `${state.clipUrl.split('?')[0]}?t=${Date.now()}` }));
-            window.dispatchEvent(new CustomEvent('clipforge:refresh-library'));
-          } else if (job.status === 'error') {
-            clearSubtitlePollTimer();
-            set({ isBurning: false });
-            showToast(job.error || 'Burn failed', 'error');
-          }
-        } catch {
-          // ignore
-        }
-      }, 1000);
-
+      showToast('Burning subtitles in background — you can continue browsing freely.', 'info');
+      startSubtitleJobPolling(res.job_id, clipName);
+      window.dispatchEvent(new CustomEvent('clipforge:refresh-jobs'));
       return true;
     } catch (err: any) {
+      persistActiveSubtitleJobId(null);
       set({ isBurning: false, activeSubtitleJobId: null });
       showToast(err.response?.data?.detail || 'Failed to start burn process', 'error');
       return false;
@@ -793,50 +886,29 @@ export const useSubtitleStore = create<SubtitleState>((set, get) => ({
   },
 
   burnGroupSubtitles: async () => {
-    const { folderPath, style, overlay } = get();
+    const { folderPath, clipUrl, style, overlay, startSubtitleJobPolling } = get();
+    const resolvedFolder = (folderPath || extractFolderPathFromClipUrl(clipUrl)).trim();
+    if (!resolvedFolder) {
+      showToast('Could not determine the clip folder path for batch mounting.', 'error');
+      return false;
+    }
+
     set({
       isBurning: true,
       burnProgress: 5,
       currentClipProgress: 0,
-      activeSubtitleJobName: folderPath,
-      burnStageMsg: `Starting subtitle mount for reels in '${folderPath}'...`,
+      activeSubtitleJobName: resolvedFolder,
+      burnStageMsg: `Starting background subtitle mount for '${resolvedFolder}'...`,
     });
     try {
       const overlays = overlay.text.trim() ? [overlay] : [];
-      const res = await apiClient.burnGroupSubtitles(folderPath, { style, styles: style, overlays });
-      const jobId = res.job_id;
-      set({ activeSubtitleJobId: jobId });
-
-      clearSubtitlePollTimer();
-      activeSubtitlePollTimer = setInterval(async () => {
-        try {
-          const job = await apiClient.getSubtitleJob(jobId);
-          set({
-            burnProgress: job.progress || 0,
-            currentClipProgress: job.current_clip_progress || 0,
-            currentClipIndex: job.current_clip_index || 1,
-            totalClips: job.total_clips || res.total_clips || 1,
-            currentClipName: job.current_clip || '',
-            burnStageMsg: job.stage_msg || job.message || 'Mounting subtitles...',
-          });
-
-          if (job.status === 'completed') {
-            clearSubtitlePollTimer();
-            set({ isBurning: false, burnProgress: 100, currentClipProgress: 100, burnStageMsg: 'Done!' });
-            showToast('Subtitles & text overlays mounted to all reels in folder!', 'success');
-            window.dispatchEvent(new CustomEvent('clipforge:refresh-library'));
-          } else if (job.status === 'error') {
-            clearSubtitlePollTimer();
-            set({ isBurning: false });
-            showToast(job.error || 'Group burn failed', 'error');
-          }
-        } catch {
-          // ignore
-        }
-      }, 1000);
-
+      const res = await apiClient.burnGroupSubtitles(resolvedFolder, { style, styles: style, overlays });
+      showToast(`Mounting subtitles to ${res.total_clips || 'all'} reels in background!`, 'info');
+      startSubtitleJobPolling(res.job_id, resolvedFolder);
+      window.dispatchEvent(new CustomEvent('clipforge:refresh-jobs'));
       return true;
     } catch {
+      persistActiveSubtitleJobId(null);
       set({ isBurning: false, activeSubtitleJobId: null });
       showToast('Failed to mount group subtitles & overlays', 'error');
       return false;

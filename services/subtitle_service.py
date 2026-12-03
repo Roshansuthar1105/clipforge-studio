@@ -247,7 +247,7 @@ def _resolve_ass_anchor_and_pos(
         try:
             pct = float(raw_pct)
         except Exception:
-            pct = 83.0
+            pct = 79.0
     elif pos_preset == "top":
         pct = 20.0
     elif pos_preset == "middle":
@@ -255,7 +255,7 @@ def _resolve_ass_anchor_and_pos(
     elif pos_preset == "bottom":
         pct = 88.0
     else:
-        pct = 83.0
+        pct = 79.0
 
     pct = max(8.0, min(92.0, pct))
     y_px = int(round(video_height * (pct / 100.0)))
@@ -280,12 +280,12 @@ def _generate_ass_header(
 ) -> tuple[str, str, str, str, str, str, float]:
     """Generate ASS header and return primary/highlight/outline colors, transform, pos_tag, outline_width."""
     style = style or {}
-    font_name = style.get("font_name") or style.get("font_family") or "Arial Black"
-    font_size = int(style.get("font_size", 48))
+    font_name = style.get("font_name") or style.get("font_family") or "Verdana"
+    font_size = int(style.get("font_size", 64))
     primary_color = hex_to_ass_color(style.get("primary_color") or style.get("text_color") or "#FFFFFF")
-    highlight_color = hex_to_ass_color(style.get("highlight_color") or "#FACC15")
+    highlight_color = hex_to_ass_color(style.get("highlight_color") or "#4B9FF5")
     outline_color = hex_to_ass_color(style.get("outline_color") or "#000000")
-    outline_width = float(style.get("outline_width", 3.0))
+    outline_width = float(style.get("outline_width", 0.0))
     shadow_depth = float(style.get("shadow_depth", 1.5))
     text_transform = _resolve_text_transform(style)
     box_style = style.get("box_style", "none")  # none, box, pill, banner
@@ -338,18 +338,18 @@ def build_overlay_styles_and_events(
             continue
 
         style_name = f"TextOverlay_{idx}"
-        font_name = ov.get("font_family") or ov.get("font_name") or "Arial Black"
-        font_size = int(ov.get("font_size", 54))
+        font_name = ov.get("font_family") or ov.get("font_name") or "Outfit"
+        font_size = int(ov.get("font_size", 64))
         text_color = hex_to_ass_color(ov.get("text_color", "#FFFFFF"))
         outline_color = hex_to_ass_color(ov.get("outline_color", "#000000"))
-        outline_width = float(ov.get("outline_width", 4.0))
-        box_style = ov.get("box_style", "box")
+        outline_width = float(ov.get("outline_width", 0.0))
+        box_style = ov.get("box_style", "none")
         box_opacity = float(ov.get("box_opacity", 0.65))
         box_alpha = int(round(max(0.0, min(1.0, 1.0 - box_opacity)) * 255))
         back_color = hex_to_ass_color(ov.get("box_color", "#000000"), alpha=box_alpha)
         border_style = 3 if box_style in ("box", "banner") else 1
 
-        pos_pct = float(ov.get("position_y_pct", 15))
+        pos_pct = float(ov.get("position_y_pct", 16))
         align_h = str(ov.get("alignment", "center")).lower()
 
         if pos_pct <= 45:
@@ -623,13 +623,16 @@ def burn_subtitles_to_clip(
     style: Optional[Dict[str, Any]] = None,
     overlays: Optional[List[Dict[str, Any]]] = None,
     progress_callback: Optional[Callable[[float, float], None]] = None,
+    cancel_event: Optional[threading.Event] = None,
 ) -> Path:
     """
     Burn custom styled ASS subtitles and text overlays into video using FFmpeg.
-    Supports real-time frame/second progress callbacks.
+    Supports real-time frame/second progress callbacks and cooperative cancellation.
     """
     if not input_video.exists():
         raise FileNotFoundError(f"Input video not found: {input_video}")
+    if cancel_event and cancel_event.is_set():
+        raise RuntimeError("Job cancelled by user")
 
     total_duration = probe_video_duration(input_video)
 
@@ -662,8 +665,13 @@ def burn_subtitles_to_clip(
             _build_burn_cmd,
             total_duration=total_duration,
             progress_callback=progress_callback,
+            cancel_event=cancel_event,
         )
         return output_video
+    except Exception:
+        if output_video.exists():
+            output_video.unlink(missing_ok=True)
+        raise
 
     finally:
         if ass_path.exists():

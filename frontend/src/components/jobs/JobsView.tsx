@@ -71,12 +71,19 @@ export const JobsView: React.FC = () => {
     loadPublishHistory();
     loadScheduledPosts();
 
-    // Poller for scheduled posts so counts and countdowns stay fresh
+    const handleRefreshJobs = () => loadJobsList();
+    window.addEventListener('clipforge:refresh-jobs', handleRefreshJobs);
+
+    // Poller for scheduled posts & background jobs so counts stay fresh
     const timer = setInterval(() => {
       loadScheduledPosts();
+      loadJobsList();
       setNowMs(Date.now());
     }, 10000);
-    return () => clearInterval(timer);
+    return () => {
+      window.removeEventListener('clipforge:refresh-jobs', handleRefreshJobs);
+      clearInterval(timer);
+    };
   }, [loadJobsList, loadPublishHistory, loadScheduledPosts]);
 
   const filteredJobs = jobsList.filter((j) => {
@@ -86,11 +93,19 @@ export const JobsView: React.FC = () => {
         j.status === 'pending' ||
         j.status === 'downloading' ||
         j.status === 'slicing' ||
-        j.status === 'processing'
+        j.status === 'processing' ||
+        j.status === 'uploading' ||
+        j.status === 'running' ||
+        j.status === 'paused_on_failure'
       );
     if (activeJobFilter === 'completed') return j.status === 'completed';
     if (activeJobFilter === 'error')
-      return j.status === 'error' || j.status === 'failed' || j.status === 'cancelled';
+      return (
+        j.status === 'error' ||
+        j.status === 'failed' ||
+        j.status === 'cancelled' ||
+        j.status === 'partial'
+      );
     return true;
   });
 
@@ -231,8 +246,9 @@ export const JobsView: React.FC = () => {
             ))}
           </div>
 
-          {/* Active Subtitle Mounting Card if running */}
-          {(isSubtitleBurning || (activeSubtitleJobId && burnProgress > 0 && burnProgress < 100)) && (
+          {/* Active Subtitle Mounting Card fallback only if not already merged in jobsList */}
+          {(isSubtitleBurning || (activeSubtitleJobId && burnProgress > 0 && burnProgress < 100)) &&
+            !jobsList.some((j) => j.id === activeSubtitleJobId) && (
             <div className="glass-panel p-5 border border-amber-500/40 bg-amber-950/20 rounded-2xl relative overflow-hidden mb-4">
               <div className="flex items-start justify-between gap-4">
                 <div className="flex-1">
@@ -318,7 +334,10 @@ export const JobsView: React.FC = () => {
                   job.status === 'pending' ||
                   job.status === 'downloading' ||
                   job.status === 'slicing' ||
-                  job.status === 'processing';
+                  job.status === 'processing' ||
+                  job.status === 'uploading' ||
+                  job.status === 'running' ||
+                  job.status === 'paused_on_failure';
                 const isDownloading = job.status === 'downloading' || job.stage === 'downloading';
                 const isClipping = (job.status === 'slicing' || job.status === 'processing') && job.stage === 'clipping';
 
@@ -333,18 +352,37 @@ export const JobsView: React.FC = () => {
                           <span className="font-mono text-xs text-indigo-400 font-semibold px-2 py-0.5 rounded-lg bg-indigo-500/10 border border-indigo-500/20">
                             #{job.id.slice(0, 8)}
                           </span>
+                          {job.kind === 'subtitle' && (
+                            <span className="px-2 py-0.5 rounded-lg text-[10px] uppercase font-bold tracking-wider bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                              Subtitles
+                            </span>
+                          )}
+                          {job.kind === 'publish' && (
+                            <span className="px-2 py-0.5 rounded-lg text-[10px] uppercase font-bold tracking-wider bg-pink-500/15 text-pink-300 border border-pink-500/30">
+                              Publish
+                            </span>
+                          )}
                           <span
                             className={`px-2.5 py-0.5 rounded-full text-[10px] uppercase font-bold tracking-wider ${
                               job.status === 'completed'
                                 ? 'bg-emerald-500/15 text-emerald-400 border border-emerald-500/30'
-                                : job.status === 'error' || job.status === 'failed' || job.status === 'cancelled'
+                                : job.status === 'error' ||
+                                  job.status === 'failed' ||
+                                  job.status === 'cancelled' ||
+                                  job.status === 'paused_on_failure'
                                 ? 'bg-rose-500/15 text-rose-400 border border-rose-500/30'
                                 : isDownloading
                                 ? 'bg-amber-500/15 text-amber-400 border border-amber-500/30'
                                 : 'bg-indigo-500/15 text-indigo-400 border border-indigo-500/30'
                             }`}
                           >
-                            {isDownloading ? 'Downloading' : isClipping ? 'Clipping' : job.status}
+                            {isDownloading
+                              ? 'Downloading'
+                              : isClipping
+                              ? 'Clipping'
+                              : job.status === 'paused_on_failure'
+                              ? 'Paused'
+                              : job.status}
                           </span>
                           {job.current_clip && job.total_clips && (
                             <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded-full bg-purple-500/20 text-purple-300 border border-purple-500/30">

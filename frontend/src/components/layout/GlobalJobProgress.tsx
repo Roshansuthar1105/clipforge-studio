@@ -1,5 +1,5 @@
 import React, { useEffect } from 'react';
-import { Loader2, X, Check, ArrowDown, Scissors, Rocket, Share2, ExternalLink, Flame } from 'lucide-react';
+import { Loader2, X, Check, ArrowDown, Scissors, Rocket, Share2, ExternalLink, Flame, RotateCcw, SkipForward } from 'lucide-react';
 import { useJobsStore } from '../../stores/useJobsStore';
 import { usePublishStore } from '../../stores/usePublishStore';
 import { useSubtitleStore } from '../../stores/useSubtitleStore';
@@ -8,6 +8,8 @@ export const GlobalJobProgress: React.FC = () => {
   const { activeJob, activeJobId, cancelActiveJob, dismissActiveJob } = useJobsStore();
   const {
     isPublishing: isPublishActive,
+    pausedOnFailure: isPublishPaused,
+    pausedErrorMessage: publishPausedError,
     activeBatchId,
     activeJobId: activePublishJobId,
     activeClipName,
@@ -17,6 +19,9 @@ export const GlobalJobProgress: React.FC = () => {
     totalBatchCount,
     batchStageMsg,
     targetProgress,
+    cancelActivePublishJob,
+    retryPausedBatch,
+    skipPausedBatch,
     dismissPublishJob,
   } = usePublishStore();
   const {
@@ -29,6 +34,7 @@ export const GlobalJobProgress: React.FC = () => {
     totalClips: subtitleTotalClips,
     currentClipName: subtitleClipName,
     burnStageMsg,
+    cancelSubtitleJob,
     dismissSubtitleJob,
   } = useSubtitleStore();
 
@@ -46,13 +52,13 @@ export const GlobalJobProgress: React.FC = () => {
 
   // Auto-dismiss completed publish notification after 15 seconds
   useEffect(() => {
-    if (!isPublishActive && (activePublishJobId || activeBatchId) && publishOverallProgress === 100) {
+    if (!isPublishActive && !isPublishPaused && (activePublishJobId || activeBatchId) && publishOverallProgress === 100) {
       const timer = setTimeout(() => {
         dismissPublishJob();
       }, 15000);
       return () => clearTimeout(timer);
     }
-  }, [isPublishActive, activePublishJobId, activeBatchId, publishOverallProgress, dismissPublishJob]);
+  }, [isPublishActive, isPublishPaused, activePublishJobId, activeBatchId, publishOverallProgress, dismissPublishJob]);
 
   // Auto-dismiss completed subtitle burn notification after 15 seconds
   useEffect(() => {
@@ -65,7 +71,12 @@ export const GlobalJobProgress: React.FC = () => {
   }, [isSubtitleBurning, activeSubtitleJobId, burnProgress, dismissSubtitleJob]);
 
   const showVideoJob = Boolean(activeJobId || activeJob);
-  const showPublishJob = Boolean(isPublishActive || (activePublishJobId && targetProgress.length > 0) || (activeBatchId && publishOverallProgress > 0));
+  const showPublishJob = Boolean(
+    isPublishActive ||
+      isPublishPaused ||
+      (activePublishJobId && targetProgress.length > 0) ||
+      (activeBatchId && publishOverallProgress > 0)
+  );
   const showSubtitleJob = Boolean(isSubtitleBurning || (activeSubtitleJobId && burnProgress > 0));
 
   if (!showVideoJob && !showPublishJob && !showSubtitleJob) return null;
@@ -294,6 +305,16 @@ export const GlobalJobProgress: React.FC = () => {
                   </span>
                 )}
               </div>
+              {isSubtitleBurning && (
+                <button
+                  type="button"
+                  className="px-3 py-1.5 rounded-xl border border-rose-500/30 bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 text-xs font-bold transition-all flex items-center gap-1 cursor-pointer"
+                  onClick={() => cancelSubtitleJob()}
+                  title="Cancel subtitle job"
+                >
+                  <X className="w-3.5 h-3.5" /> Cancel
+                </button>
+              )}
               <button
                 type="button"
                 className="p-1.5 rounded-xl text-slate-400 hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
@@ -359,12 +380,20 @@ export const GlobalJobProgress: React.FC = () => {
                   <span className="text-sm font-bold text-white">Social Media Publishing</span>
                   <span
                     className={`text-[10px] font-extrabold uppercase tracking-wider px-2 py-0.5 rounded-full border ${
-                      !isPublishActive && publishOverallProgress === 100
+                      isPublishPaused
+                        ? 'bg-rose-500/20 text-rose-300 border-rose-500/30'
+                        : !isPublishActive && publishOverallProgress === 100
                         ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30'
                         : 'bg-pink-500/20 text-pink-300 border-pink-500/30'
                     }`}
                   >
-                    {isPublishActive ? (isBatchPublish ? 'Batch Posting' : 'Publishing...') : 'Completed'}
+                    {isPublishPaused
+                      ? 'Paused (Failure)'
+                      : isPublishActive
+                      ? isBatchPublish
+                        ? 'Batch Posting'
+                        : 'Publishing...'
+                      : 'Completed'}
                   </span>
                   {isBatchPublish && totalBatchCount > 1 && (
                     <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded-full bg-pink-500/20 text-pink-300 border border-pink-500/30">
@@ -373,17 +402,19 @@ export const GlobalJobProgress: React.FC = () => {
                   )}
                 </div>
                 <p className="text-xs text-slate-300 mt-1 max-w-2xl font-mono truncate">
-                  {batchStageMsg ||
-                    (isBatchPublish
-                      ? `Posting files ${currentBatchIndex}/${totalBatchCount}: ${activeClipName || 'reel'}...`
-                      : activeClipName
-                      ? `Publishing "${activeClipName}" across selected channels...`
-                      : 'Uploading reels across channels...')}
+                  {isPublishPaused && publishPausedError
+                    ? publishPausedError
+                    : batchStageMsg ||
+                      (isBatchPublish
+                        ? `Posting files ${currentBatchIndex}/${totalBatchCount}: ${activeClipName || 'reel'}...`
+                        : activeClipName
+                        ? `Publishing "${activeClipName}" across selected channels...`
+                        : 'Uploading reels across channels...')}
                 </p>
               </div>
             </div>
 
-            <div className="flex items-center gap-3 self-end sm:self-center shrink-0">
+            <div className="flex items-center gap-2 sm:gap-3 self-end sm:self-center shrink-0 flex-wrap justify-end">
               <div className="text-right">
                 <span className="text-xl font-black text-pink-300 font-mono tracking-tight mr-1">
                   {publishOverallProgress}%
@@ -394,6 +425,36 @@ export const GlobalJobProgress: React.FC = () => {
                   </span>
                 )}
               </div>
+              {isPublishPaused && activeBatchId && (
+                <>
+                  <button
+                    type="button"
+                    className="px-3 py-1.5 rounded-xl border border-amber-500/30 bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 text-xs font-bold transition-all flex items-center gap-1 cursor-pointer"
+                    onClick={() => retryPausedBatch()}
+                    title="Retry failed clip"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" /> Retry Part
+                  </button>
+                  <button
+                    type="button"
+                    className="px-3 py-1.5 rounded-xl border border-indigo-500/30 bg-indigo-500/15 hover:bg-indigo-500/25 text-indigo-300 text-xs font-bold transition-all flex items-center gap-1 cursor-pointer"
+                    onClick={() => skipPausedBatch()}
+                    title="Skip failed clip and continue batch"
+                  >
+                    <SkipForward className="w-3.5 h-3.5" /> Skip Part
+                  </button>
+                </>
+              )}
+              {(isPublishActive || isPublishPaused) && (
+                <button
+                  type="button"
+                  className="px-3 py-1.5 rounded-xl border border-rose-500/30 bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 text-xs font-bold transition-all flex items-center gap-1 cursor-pointer"
+                  onClick={() => cancelActivePublishJob()}
+                  title="Cancel publish job"
+                >
+                  <X className="w-3.5 h-3.5" /> Cancel
+                </button>
+              )}
               <button
                 type="button"
                 className="p-1.5 rounded-xl text-slate-400 hover:text-white hover:bg-white/10 transition-colors cursor-pointer"

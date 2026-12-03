@@ -4,6 +4,7 @@ import {
   calculateMaxClipsForRange,
   cleanBaseClipTitle,
   escapeRegExp,
+  extractFolderPathFromClipUrl,
   extractPartNumber,
   isIgnoredClipFilename,
   isWordPreviewHighlighted,
@@ -158,4 +159,16 @@ test('normalizeSubtitleStyle handles highlight_style and upgrades legacy outline
   ]);
   assert.ok(synced[0].end <= synced[1].start);
   assert.equal(synced[0].is_highlighted, true);
+});
+
+test('extractFolderPathFromClipUrl extracts decoded folder path from media clip URL', () => {
+  assert.equal(
+    extractFolderPathFromClipUrl('/media/clips/my%20clips/Harsh%20Gujral/Part%201.mp4?t=123'),
+    'my clips/Harsh Gujral'
+  );
+  assert.equal(
+    extractFolderPathFromClipUrl('http://localhost:10000/media/clips/ShowFolder/Part%202.mp4'),
+    'ShowFolder'
+  );
+  assert.equal(extractFolderPathFromClipUrl('/media/clips/SingleRootClip.mp4', 'General'), 'General');
 });

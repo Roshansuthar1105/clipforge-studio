@@ -10,6 +10,10 @@ from publisher.jobs import (
     start_batch_publish_job,
     get_batch_publish_job_status,
     retry_batch_publish_job,
+    list_active_publish_jobs,
+    cancel_publish_job,
+    delete_publish_job_entry,
+    clear_completed_publish_jobs,
 )
 from publisher.history import get_publish_history, delete_publish_record, clear_publish_history
 
@@ -84,6 +88,46 @@ def skip_batch_failed_part(batch_id: str):
         raise HTTPException(status_code=400, detail=str(ve))
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc))
+
+
+@router.post("/batch/{batch_id}/cancel")
+def cancel_batch_job(batch_id: str):
+    """Cooperatively cancel an active batch publish job."""
+    cancelled = cancel_publish_job(batch_id, is_batch=True)
+    if not cancelled:
+        raise HTTPException(status_code=404, detail="Batch publish job not found")
+    return {"success": True, "job": cancelled}
+
+
+@router.get("/jobs")
+@router.get("/jobs/")
+def list_publish_jobs():
+    """Return active and recent single/batch publish jobs sorted newest-first."""
+    return {"jobs": list_active_publish_jobs()}
+
+
+@router.delete("/jobs/completed")
+def clear_completed_publish_entries():
+    """Remove completed/cancelled publish jobs from active tracking."""
+    removed = clear_completed_publish_jobs()
+    return {"success": True, "removed": removed}
+
+
+@router.delete("/jobs/{job_id}")
+def delete_publish_entry(job_id: str):
+    """Remove a specific publish or batch publish entry from active tracking."""
+    if not delete_publish_job_entry(job_id):
+        raise HTTPException(status_code=404, detail="Publish job not found")
+    return {"success": True}
+
+
+@router.post("/{job_id}/cancel")
+def cancel_single_publish_job(job_id: str):
+    """Cooperatively cancel an active single publish job."""
+    cancelled = cancel_publish_job(job_id, is_batch=False)
+    if not cancelled:
+        raise HTTPException(status_code=404, detail="Publish job not found")
+    return {"success": True, "job": cancelled}
 
 
 @router.get("/history")

@@ -89,6 +89,13 @@ export const App: React.FC = () => {
       startJobPolling(activeJobId);
     }
 
+    const { activeSubtitleJobId, startSubtitleJobPolling } = useSubtitleStore.getState();
+    if (activeSubtitleJobId) {
+      startSubtitleJobPolling(activeSubtitleJobId);
+    }
+
+    usePublishStore.getState().restorePersistedPublishJob();
+
     return () => window.removeEventListener('hashchange', onHashChange);
   }, []);
 

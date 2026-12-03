@@ -213,6 +213,27 @@ export function calculateMaxClipsForRange(
   return Math.min(100, Math.max(1, Math.ceil(effectiveDuration / safeClipLen)));
 }
 
+export function extractFolderPathFromClipUrl(
+  clipUrl: string,
+  fallbackFolder: string = ''
+): string {
+  if (!clipUrl) return fallbackFolder;
+  const noQuery = clipUrl.split('?')[0];
+  const idx = noQuery.indexOf('/media/clips/');
+  if (idx === -1) return fallbackFolder;
+  const rawRel = noQuery.slice(idx + '/media/clips/'.length).replace(/^\/+/, '');
+  let decodedRel = rawRel;
+  try {
+    decodedRel = decodeURIComponent(rawRel);
+  } catch {
+    decodedRel = rawRel;
+  }
+  const parts = decodedRel.split('/').filter(Boolean);
+  if (parts.length <= 1) return fallbackFolder;
+  parts.pop();
+  return parts.join('/');
+}
+
 export function escapeRegExp(str: string): string {
   return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }

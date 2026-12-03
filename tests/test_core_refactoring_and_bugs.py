@@ -280,6 +280,227 @@ class TestSecurityAndBugFixes(unittest.TestCase):
             with main.jobs_lock:
                 main.jobs.pop(job_id, None)
 
+    def test_oauth_redirect_defaults_use_port_10000(self):
+        import os
+        from accounts import instagram_oauth, youtube_oauth
+
+        with patch("accounts.youtube_oauth.load_dotenv"), patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(
+                youtube_oauth.get_google_redirect_uri(),
+                "http://localhost:10000/accounts/youtube/callback",
+            )
+
+        with patch("accounts.instagram_oauth.load_dotenv"), patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(
+                instagram_oauth.get_meta_redirect_uri(),
+                "http://localhost:10000/accounts/instagram/callback",
+            )
+
+    def test_group_subtitle_burn_accepts_encoded_nested_folder_path(self):
+        from fastapi.testclient import TestClient
+        from routers import subtitles_router
+
+        with tempfile.TemporaryDirectory() as tmp:
+            clips_dir = Path(tmp) / "clips"
+            folder = clips_dir / "my clips" / "Test Show"
+            folder.mkdir(parents=True)
+            clip_file = folder / "Test Show Part 1.mp4"
+            clip_file.write_bytes(b"0")
+
+            client = TestClient(main.app)
+            with (
+                patch.object(subtitles_router, "CLIPS_DIR", clips_dir),
+                patch.object(subtitles_router, "_process_group_subtitle_job"),
+            ):
+                resp = client.post(
+                    "/api/subtitles/groups/my%20clips%2FTest%20Show/subtitles/burn",
+                    json={"overlays": [{"text": "PART 1"}], "replace_original": True},
+                )
+                self.assertEqual(resp.status_code, 200)
+                data = resp.json()
+                self.assertTrue(data["success"])
+                self.assertEqual(data["folder_name"], "Test Show")
+
+    def test_subtitle_jobs_list_cancel_and_delete_endpoints(self):
+        from fastapi.testclient import TestClient
+        from routers import subtitles_router
+
+        with tempfile.TemporaryDirectory() as tmp:
+            jobs_file = Path(tmp) / "subtitle_jobs.json"
+            running_id = "sub_job_running_1"
+            done_id = "sub_job_done_2"
+            cancel_ev = __import__("threading").Event()
+
+            client = TestClient(main.app)
+            with (
+                patch.object(subtitles_router, "SUBTITLE_JOBS_FILE", jobs_file),
+                patch.dict(
+                    subtitles_router._subtitle_jobs,
+                    {
+                        running_id: {
+                            "job_id": running_id,
+                            "status": "processing",
+                            "progress": 42,
+                            "current_clip": "Reel 1.mp4",
+                            "created_at": "2026-12-03T10:00:00+00:00",
+                        },
+                        done_id: {
+                            "job_id": done_id,
+                            "status": "completed",
+                            "progress": 100,
+                            "folder_name": "Show",
+                            "created_at": "2026-12-03T11:00:00+00:00",
+                        },
+                    },
+                    clear=True,
+                ),
+                patch.dict(subtitles_router._subtitle_cancel_events, {running_id: cancel_ev}, clear=True),
+            ):
+                # 1. List should return newest first
+                list_resp = client.get("/api/subtitles/subtitle-jobs")
+                self.assertEqual(list_resp.status_code, 200)
+                jobs = list_resp.json()["jobs"]
+                self.assertEqual([j["job_id"] for j in jobs], [done_id, running_id])
+
+                # 2. Cancel sets cancel_event, marks cancelled, and blocks later overwrites
+                cancel_resp = client.post(f"/api/subtitles/subtitle-jobs/{running_id}/cancel")
+                self.assertEqual(cancel_resp.status_code, 200)
+                self.assertTrue(cancel_ev.is_set())
+                subtitles_router._update_subtitle_job(running_id, status="completed", progress=100)
+                self.assertEqual(subtitles_router._get_subtitle_job(running_id)["status"], "cancelled")
+
+                # 3. Delete completed / specific job
+                del_resp = client.delete(f"/api/subtitles/subtitle-jobs/{done_id}")
+                self.assertEqual(del_resp.status_code, 200)
+                self.assertIsNone(subtitles_router._get_subtitle_job(done_id))
+
+    def test_default_subtitle_and_overlay_styles(self):
+        from routers.subtitles_router import _normalize_subtitle_styles
+        from services.subtitle_service import build_ass_content, build_overlay_styles_and_events
+        from services.transcription_service import _apply_default_subtitle_styles
+
+        normalized = _normalize_subtitle_styles({})
+        self.assertEqual(normalized["preset_name"], "hormozi")
+        self.assertEqual(normalized["font_family"], "Verdana")
+        self.assertEqual(normalized["font_name"], "Verdana")
+        self.assertEqual(normalized["font_size"], 64)
+        self.assertEqual(normalized["primary_color"], "#FFFFFF")
+        self.assertEqual(normalized["highlight_color"], "#4B9FF5")
+        self.assertEqual(normalized["highlight_mode"], "active_word")
+        self.assertEqual(normalized["highlight_style"], "pop")
+        self.assertEqual(normalized["outline_width"], 0.0)
+        self.assertEqual(normalized["position_percent"], 79)
+        self.assertEqual(normalized["margin_v"], 403)
+        self.assertEqual(normalized["words_per_screen"], 3)
+        self.assertTrue(normalized["uppercase"])
+
+        tr_defaults = _apply_default_subtitle_styles({})
+        self.assertEqual(tr_defaults["font_family"], "Verdana")
+        self.assertEqual(tr_defaults["font_size"], 64)
+        self.assertEqual(tr_defaults["highlight_color"], "#4B9FF5")
+        self.assertEqual(tr_defaults["outline_width"], 0)
+        self.assertEqual(tr_defaults["position_percent"], 79)
+
+        ass = build_ass_content([{"start": 0.0, "end": 1.0, "text": "hello world", "words": []}], style={})
+        self.assertIn("Style: Default,Verdana,64,", ass)
+        self.assertIn(",100,100,1,0,1,0.0,1.5,", ass)
+        self.assertIn("&H00F59F4B&", ass)
+        self.assertIn("\\pos(540,1517)", ass)
+
+        ov_styles, ov_events = build_overlay_styles_and_events(
+            [{"text": "Headline", "apply_to_whole": True}],
+            video_width=1080,
+            video_height=1920,
+        )
+        self.assertEqual(len(ov_styles), 1)
+        self.assertIn("Style: TextOverlay_1,Outfit,64,", ov_styles[0])
+        self.assertIn(",1,0.0,0,8,60,60,307,1", ov_styles[0])
+        self.assertEqual(len(ov_events), 1)
+
+    def test_publish_jobs_list_and_cooperative_cancel(self):
+        from fastapi.testclient import TestClient
+        from publisher import jobs as pub_jobs
+
+        single_id = "pub_single_1"
+        batch_id = "pub_batch_2"
+        ev_single = __import__("threading").Event()
+        ev_batch = __import__("threading").Event()
+
+        client = TestClient(main.app)
+        with (
+            patch.dict(
+                pub_jobs._publish_jobs,
+                {
+                    single_id: {
+                        "job_id": single_id,
+                        "clip_name": "Part 1.mp4",
+                        "title": "Single Post",
+                        "started_at": "2026-12-03T10:00:00+00:00",
+                        "status": "uploading",
+                        "all_done": False,
+                        "targets": [
+                            {"account_id": "acc1", "account_alias": "YT", "platform": "youtube", "status": "uploading", "progress": 40},
+                            {"account_id": "acc2", "account_alias": "IG", "platform": "instagram", "status": "queued", "progress": 0},
+                        ],
+                    }
+                },
+                clear=True,
+            ),
+            patch.dict(
+                pub_jobs._batch_publish_jobs,
+                {
+                    batch_id: {
+                        "batch_id": batch_id,
+                        "started_at": "2026-12-03T11:00:00+00:00",
+                        "total_clips": 2,
+                        "current_clip_index": 0,
+                        "current_clip_number": 1,
+                        "current_clip_name": "Part 1.mp4",
+                        "current_clip_progress": 50,
+                        "progress": 25,
+                        "message": "Posting files 1/2",
+                        "stage_msg": "Posting files 1/2",
+                        "status": "running",
+                        "all_done": False,
+                        "_request": object(),
+                        "clips": [
+                            {"job_id": "c1", "clip_name": "Part 1.mp4", "targets": [{"status": "uploading", "progress": 50}]},
+                            {"job_id": "c2", "clip_name": "Part 2.mp4", "targets": [{"status": "queued", "progress": 0}]},
+                        ],
+                    }
+                },
+                clear=True,
+            ),
+            patch.dict(pub_jobs._publish_cancel_events, {single_id: ev_single, batch_id: ev_batch}, clear=True),
+        ):
+            # 1. GET /publish/jobs returns newest-first and strips _request
+            list_resp = client.get("/publish/jobs")
+            self.assertEqual(list_resp.status_code, 200)
+            jobs = list_resp.json()["jobs"]
+            self.assertEqual([j["id"] for j in jobs], [batch_id, single_id])
+            self.assertNotIn("_request", jobs[0])
+            self.assertTrue(all(j["kind"] == "publish" for j in jobs))
+
+            # 2. Cancel single publish job
+            cancel_single = client.post(f"/publish/{single_id}/cancel")
+            self.assertEqual(cancel_single.status_code, 200)
+            self.assertTrue(ev_single.is_set())
+            self.assertEqual(pub_jobs._publish_jobs[single_id]["status"], "cancelled")
+            self.assertTrue(all(t["status"] == "cancelled" for t in pub_jobs._publish_jobs[single_id]["targets"]))
+
+            # 3. Cancel batch publish job
+            cancel_batch = client.post(f"/publish/batch/{batch_id}/cancel")
+            self.assertEqual(cancel_batch.status_code, 200)
+            self.assertTrue(ev_batch.is_set())
+            self.assertEqual(pub_jobs._batch_publish_jobs[batch_id]["status"], "cancelled")
+            for clip_entry in pub_jobs._batch_publish_jobs[batch_id]["clips"]:
+                self.assertTrue(all(t["status"] == "cancelled" for t in clip_entry["targets"]))
+
+            # 4. Delete single entry cleanly
+            del_resp = client.delete(f"/publish/jobs/{single_id}")
+            self.assertEqual(del_resp.status_code, 200)
+            self.assertNotIn(single_id, pub_jobs._publish_jobs)
+
 
 if __name__ == "__main__":
     unittest.main()
