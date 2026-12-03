@@ -157,7 +157,7 @@ export const App: React.FC = () => {
   };
 
   return (
-    <div className="min-h-screen bg-[#080b13] text-slate-100 flex flex-col selection:bg-indigo-500 selection:text-white">
+    <div className="flex min-h-screen flex-col bg-background text-foreground selection:bg-primary selection:text-primary-foreground">
       {/* Top Header */}
       <Header currentView={currentView} onSwitchView={handleSwitchView} />
 

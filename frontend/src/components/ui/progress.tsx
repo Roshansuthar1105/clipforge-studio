@@ -24,7 +24,7 @@ const Progress = React.forwardRef<HTMLDivElement, ProgressProps>(
       >
         <div
           className={cn(
-            'h-full rounded-full bg-gradient-to-r from-indigo-500 via-purple-500 to-pink-500 transition-all duration-300',
+            'h-full rounded-full bg-gradient-to-r from-blue-500 via-sky-400 to-cyan-400 transition-all duration-300',
             indicatorClassName
           )}
           style={{ width: `${clamped}%` }}

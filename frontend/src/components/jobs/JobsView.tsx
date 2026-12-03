@@ -26,6 +26,14 @@ import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Card } from '@/components/ui/card';
 import { Progress } from '@/components/ui/progress';
+import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import {
+  Empty,
+  EmptyHeader,
+  EmptyMedia,
+  EmptyTitle,
+  EmptyDescription,
+} from '@/components/ui/empty';
 import { cn } from '@/lib/utils';
 import type { PublishRecord, ScheduledPost } from '@/types';
 
@@ -173,64 +181,37 @@ export const JobsView: React.FC = () => {
     <div className="flex flex-col gap-6 pb-12 animate-in fade-in">
       {/* Top Header & Segmented Tabs */}
       <div className="flex flex-col items-stretch justify-between gap-4 sm:flex-row sm:items-center">
-        <div className="inline-flex self-start rounded-2xl border border-border bg-slate-900/80 p-1.5 shadow-inner backdrop-blur-md">
-          <button
-            type="button"
-            className={cn(
-              'flex cursor-pointer items-center gap-2 rounded-xl px-4 py-2.5 text-xs font-bold transition-all',
-              activeTab === 'jobs'
-                ? 'bg-gradient-to-r from-indigo-600 to-purple-600 text-white shadow-lg shadow-indigo-500/25'
-                : 'text-slate-400 hover:bg-white/5 hover:text-white'
-            )}
-            onClick={() => setActiveTab('jobs')}
-          >
-            <ListChecks className="size-4" />
-            <span>Background Jobs</span>
-            <span className="rounded-full bg-white/20 px-2 py-0.5 font-mono text-[10px] font-bold">
-              {jobsList.length}
-            </span>
-          </button>
-
-          <button
-            type="button"
-            className={cn(
-              'flex cursor-pointer items-center gap-2 rounded-xl px-4 py-2.5 text-xs font-bold transition-all',
-              activeTab === 'scheduled'
-                ? 'bg-gradient-to-r from-purple-600 to-pink-600 text-white shadow-lg shadow-purple-500/25'
-                : 'text-slate-400 hover:bg-white/5 hover:text-white'
-            )}
-            onClick={() => setActiveTab('scheduled')}
-          >
-            <Calendar className="size-4" />
-            <span>Scheduled Posts</span>
-            {pendingScheduledCount > 0 ? (
-              <span className="animate-pulse rounded-full bg-pink-500 px-2 py-0.5 font-mono text-[10px] font-extrabold text-white">
-                {pendingScheduledCount}
-              </span>
-            ) : (
+        <Tabs value={activeTab} onValueChange={(v) => setActiveTab(v as 'jobs' | 'scheduled' | 'history')}>
+          <TabsList>
+            <TabsTrigger value="jobs">
+              <ListChecks className="size-4" />
+              <span>Background Jobs</span>
               <span className="rounded-full bg-white/20 px-2 py-0.5 font-mono text-[10px] font-bold">
-                {scheduledPosts.length}
+                {jobsList.length}
               </span>
-            )}
-          </button>
-
-          <button
-            type="button"
-            className={cn(
-              'flex cursor-pointer items-center gap-2 rounded-xl px-4 py-2.5 text-xs font-bold transition-all',
-              activeTab === 'history'
-                ? 'bg-gradient-to-r from-indigo-600 to-purple-600 text-white shadow-lg shadow-indigo-500/25'
-                : 'text-slate-400 hover:bg-white/5 hover:text-white'
-            )}
-            onClick={() => setActiveTab('history')}
-          >
-            <History className="size-4" />
-            <span>Publish Audit Log</span>
-            <span className="rounded-full bg-white/20 px-2 py-0.5 font-mono text-[10px] font-bold">
-              {publishHistory.length}
-            </span>
-          </button>
-        </div>
+            </TabsTrigger>
+            <TabsTrigger value="scheduled">
+              <Calendar className="size-4" />
+              <span>Scheduled Posts</span>
+              {pendingScheduledCount > 0 ? (
+                <span className="animate-pulse rounded-full bg-cyan-500 px-2 py-0.5 font-mono text-[10px] font-extrabold text-slate-950">
+                  {pendingScheduledCount}
+                </span>
+              ) : (
+                <span className="rounded-full bg-white/20 px-2 py-0.5 font-mono text-[10px] font-bold">
+                  {scheduledPosts.length}
+                </span>
+              )}
+            </TabsTrigger>
+            <TabsTrigger value="history">
+              <History className="size-4" />
+              <span>Publish Audit Log</span>
+              <span className="rounded-full bg-white/20 px-2 py-0.5 font-mono text-[10px] font-bold">
+                {publishHistory.length}
+              </span>
+            </TabsTrigger>
+          </TabsList>
+        </Tabs>
 
         {/* Clear Action Buttons */}
         <div className="flex items-center gap-2">
@@ -354,15 +335,17 @@ export const JobsView: React.FC = () => {
             )}
 
           {filteredJobs.length === 0 ? (
-            <Card className="p-16 text-center bg-slate-900/30">
-              <div className="mx-auto mb-4 flex size-16 items-center justify-center rounded-3xl border border-indigo-500/20 bg-indigo-500/10 text-indigo-400">
-                <Layers className="size-8" />
-              </div>
-              <h3 className="text-base font-bold text-foreground">No jobs found</h3>
-              <p className="mx-auto mt-1 max-w-sm text-xs text-muted-foreground">
-                Trigger a video slice in the Studio tab to watch background rendering progress here in real-time.
-              </p>
-            </Card>
+            <Empty>
+              <EmptyHeader>
+                <EmptyMedia variant="icon">
+                  <Layers />
+                </EmptyMedia>
+                <EmptyTitle>No jobs found</EmptyTitle>
+                <EmptyDescription>
+                  Trigger a video slice in the Studio tab to watch background rendering progress here in real-time.
+                </EmptyDescription>
+              </EmptyHeader>
+            </Empty>
           ) : (
             <div className="flex flex-col gap-3">
               {filteredJobs.map((job) => {
@@ -614,7 +597,7 @@ export const JobsView: React.FC = () => {
                   key={f}
                   variant={scheduleFilter === f ? 'default' : 'outline'}
                   size="sm"
-                  className={cn('capitalize', scheduleFilter === f && 'bg-purple-600 hover:bg-purple-500')}
+                  className="capitalize"
                   onClick={() => setScheduleFilter(f)}
                 >
                   {f}
@@ -642,15 +625,17 @@ export const JobsView: React.FC = () => {
           </div>
 
           {scheduledPosts.length === 0 ? (
-            <Card className="p-16 text-center bg-slate-900/30">
-              <div className="mx-auto mb-4 flex size-16 items-center justify-center rounded-3xl border border-purple-500/20 bg-purple-500/10 text-purple-400">
-                <Calendar className="size-8" />
-              </div>
-              <h3 className="text-base font-bold text-foreground">No scheduled posts found</h3>
-              <p className="mx-auto mt-1 max-w-sm text-xs text-muted-foreground">
-                Select any clip in the Library, click Publish, and choose "Schedule for Later" to set automated social posting times.
-              </p>
-            </Card>
+            <Empty>
+              <EmptyHeader>
+                <EmptyMedia variant="icon">
+                  <Calendar />
+                </EmptyMedia>
+                <EmptyTitle>No scheduled posts found</EmptyTitle>
+                <EmptyDescription>
+                  Select any clip in the Library, click Publish, and choose "Schedule for Later" to set automated social posting times.
+                </EmptyDescription>
+              </EmptyHeader>
+            </Empty>
           ) : (
             <div className="flex flex-col gap-3">
               {scheduledPosts.map((post) => {
@@ -884,15 +869,17 @@ export const JobsView: React.FC = () => {
           </div>
 
           {filteredHistory.length === 0 ? (
-            <Card className="p-16 text-center bg-slate-900/30">
-              <div className="mx-auto mb-4 flex size-16 items-center justify-center rounded-3xl border border-indigo-500/20 bg-indigo-500/10 text-indigo-400">
-                <History className="size-8" />
-              </div>
-              <h3 className="text-base font-bold text-foreground">No publish records yet</h3>
-              <p className="mx-auto mt-1 max-w-sm text-xs text-muted-foreground">
-                Publish a clip from the Library or wait for an automated scheduler post to see verified audit records and direct post links here.
-              </p>
-            </Card>
+            <Empty>
+              <EmptyHeader>
+                <EmptyMedia variant="icon">
+                  <History />
+                </EmptyMedia>
+                <EmptyTitle>No publish records yet</EmptyTitle>
+                <EmptyDescription>
+                  Publish a clip from the Library or wait for an automated scheduler post to see verified audit records and direct post links here.
+                </EmptyDescription>
+              </EmptyHeader>
+            </Empty>
           ) : (
             <div className="flex flex-col gap-3">
               {filteredHistory.map((rec, i) => {

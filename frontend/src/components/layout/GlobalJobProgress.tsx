@@ -163,12 +163,12 @@ export const GlobalJobProgress: React.FC = () => {
     <div className="mx-auto mt-4 flex w-full max-w-7xl flex-col gap-3 px-4 sm:px-6 lg:px-8 animate-in fade-in slide-in-from-top-3">
       {/* 1. Active Video Slicing / Downloading Job */}
       {showVideoJob && (
-        <Card className="relative overflow-hidden border-indigo-500/30 p-4 sm:p-5 shadow-2xl shadow-indigo-950/40">
-          <div className="pointer-events-none absolute top-0 right-0 h-32 w-72 rounded-full bg-indigo-500/10 blur-3xl" />
+        <Card className="relative overflow-hidden border-blue-500/30 p-4 sm:p-5 shadow-2xl shadow-blue-950/40">
+          <div className="pointer-events-none absolute top-0 right-0 h-32 w-72 rounded-full bg-blue-500/10 blur-3xl" />
 
           <div className="relative z-10 mb-3.5 flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
             <div className="flex items-center gap-3 min-w-0">
-              <div className="flex size-9 shrink-0 items-center justify-center rounded-xl border border-indigo-500/30 bg-indigo-500/20 text-indigo-400">
+              <div className="flex size-9 shrink-0 items-center justify-center rounded-xl border border-blue-500/30 bg-blue-500/15 text-blue-400">
                 {isVideoRunning ? (
                   <Loader2 className="size-4 animate-spin" />
                 ) : isVideoPaused ? (
@@ -220,7 +220,7 @@ export const GlobalJobProgress: React.FC = () => {
 
             <div className="flex flex-wrap items-center justify-end gap-2 self-end sm:self-center shrink-0">
               <div className="text-right mr-1">
-                <span className="font-mono text-xl font-black tracking-tight text-indigo-300">
+                <span className="font-mono text-xl font-black tracking-tight text-blue-300">
                   {Math.round(pct)}%
                 </span>
                 {activeJob?.stage_progress !== undefined && activeJob.stage_progress > 0 && isVideoRunning && (
@@ -352,20 +352,20 @@ export const GlobalJobProgress: React.FC = () => {
 
           {/* 4-Step Stepper */}
           <div className="relative z-10 mt-3.5 grid grid-cols-2 gap-2 border-t border-white/5 pt-3 text-[11px] font-bold sm:grid-cols-4">
-            <div className={cn('flex items-center gap-1.5', step >= 1 ? 'text-indigo-400' : 'text-slate-500')}>
-              <div className={cn('flex size-4 items-center justify-center rounded-full text-[9px]', step >= 1 ? 'bg-indigo-600 text-white' : 'bg-slate-800 text-slate-500')}>
+            <div className={cn('flex items-center gap-1.5', step >= 1 ? 'text-blue-400' : 'text-slate-500')}>
+              <div className={cn('flex size-4 items-center justify-center rounded-full text-[9px]', step >= 1 ? 'bg-blue-600 text-white' : 'bg-slate-800 text-slate-500')}>
                 <Check className="size-2.5" />
               </div>
               <span>1. Queue</span>
             </div>
-            <div className={cn('flex items-center gap-1.5', step >= 2 ? 'text-indigo-400' : 'text-slate-500')}>
-              <div className={cn('flex size-4 items-center justify-center rounded-full text-[9px]', step >= 2 ? 'bg-indigo-600 text-white' : 'bg-slate-800 text-slate-500')}>
+            <div className={cn('flex items-center gap-1.5', step >= 2 ? 'text-blue-400' : 'text-slate-500')}>
+              <div className={cn('flex size-4 items-center justify-center rounded-full text-[9px]', step >= 2 ? 'bg-blue-600 text-white' : 'bg-slate-800 text-slate-500')}>
                 <ArrowDown className="size-2.5" />
               </div>
               <span>2. Download</span>
             </div>
-            <div className={cn('flex items-center gap-1.5', step >= 3 ? 'text-indigo-400' : 'text-slate-500')}>
-              <div className={cn('flex size-4 items-center justify-center rounded-full text-[9px]', step >= 3 ? 'bg-indigo-600 text-white' : 'bg-slate-800 text-slate-500')}>
+            <div className={cn('flex items-center gap-1.5', step >= 3 ? 'text-blue-400' : 'text-slate-500')}>
+              <div className={cn('flex size-4 items-center justify-center rounded-full text-[9px]', step >= 3 ? 'bg-blue-600 text-white' : 'bg-slate-800 text-slate-500')}>
                 <Scissors className="size-2.5" />
               </div>
               <span>3. Slice Reels</span>

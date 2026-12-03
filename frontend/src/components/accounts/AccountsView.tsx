@@ -12,10 +12,22 @@ import {
   Zap,
   Cookie,
 } from 'lucide-react';
-import { useAccountsStore } from '../../stores/useAccountsStore';
-import { YouTubeCookiesModal } from './YouTubeCookiesModal';
+import { useAccountsStore } from '@/stores/useAccountsStore';
+import { YouTubeCookiesModal } from '@/components/accounts/YouTubeCookiesModal';
+import { Button } from '@/components/ui/button';
+import { Badge } from '@/components/ui/badge';
+import { Card, CardContent, CardFooter } from '@/components/ui/card';
+import { Separator } from '@/components/ui/separator';
+import {
+  Empty,
+  EmptyHeader,
+  EmptyMedia,
+  EmptyTitle,
+  EmptyDescription,
+} from '@/components/ui/empty';
+import { cn } from '@/lib/utils';
 
-const PlatformIcon: React.FC<{ platform: string; className?: string }> = ({ platform, className = 'w-5 h-5' }) => {
+const PlatformIcon: React.FC<{ platform: string; className?: string }> = ({ platform, className = 'size-5' }) => {
   if (platform === 'youtube') {
     return (
       <svg className={className} viewBox="0 0 24 24" fill="currentColor">
@@ -71,157 +83,154 @@ export const AccountsView: React.FC<AccountsViewProps> = ({ onOpenGuidePage }) =
   }, [loadAccounts]);
 
   return (
-    <div className="space-y-6 animate-in fade-in pb-12">
+    <div className="flex flex-col gap-6 pb-12 animate-in fade-in">
       {/* Header & Quick Action Buttons */}
-      <div className="flex flex-col lg:flex-row items-start lg:items-center justify-between gap-4">
-        <div>
-          <div className="flex items-center gap-2.5">
-            <div className="w-10 h-10 rounded-2xl bg-indigo-500/15 border border-indigo-500/30 flex items-center justify-center text-indigo-400">
-              <Radio className="w-5 h-5" />
-            </div>
-            <div>
-              <h2 className="text-lg font-bold text-white">Social Channel Hub</h2>
-              <p className="text-xs text-slate-400">
-                Manage authorized YouTube channels and Meta (Instagram & Facebook) publishing destinations.
-              </p>
-            </div>
+      <div className="flex flex-col items-start justify-between gap-4 lg:flex-row lg:items-center">
+        <div className="flex items-center gap-3">
+          <div className="flex size-10 items-center justify-center rounded-2xl border border-blue-500/30 bg-blue-500/15 text-blue-400">
+            <Radio className="size-5" />
+          </div>
+          <div>
+            <h2 className="font-['Outfit'] text-lg font-bold text-foreground">Social Channel Hub</h2>
+            <p className="text-xs text-muted-foreground">
+              Manage authorized YouTube channels and Meta (Instagram & Facebook) publishing destinations.
+            </p>
           </div>
         </div>
 
         {/* Action Buttons Toolbar */}
-        <div className="flex flex-wrap items-center gap-2.5">
-          {/* Setup Guide Button Attached Near Connect Buttons */}
-          <button
-            type="button"
-            className="px-3.5 py-2 rounded-xl bg-indigo-500/10 hover:bg-indigo-500/20 border border-indigo-500/30 text-indigo-300 hover:text-white text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5"
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            variant="outline"
+            className="border-blue-500/30 bg-blue-500/10 text-blue-300 hover:bg-blue-500/20 hover:text-foreground"
             onClick={() => handleOpenGuide('instagram')}
             title="Open Step-by-Step Connection Guides & 1-Click Auto-Connector"
           >
-            <BookOpen className="w-3.5 h-3.5 text-indigo-400" /> Setup Guide
-          </button>
+            <BookOpen data-icon="inline-start" />
+            Setup Guide
+          </Button>
 
-          {/* 1-Click Auto-Connect Button */}
-          <button
-            type="button"
-            className="px-4 py-2 rounded-xl bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-500 hover:to-indigo-500 text-white text-xs font-bold shadow-lg shadow-purple-500/20 transition-all cursor-pointer flex items-center gap-1.5"
+          <Button
+            className="bg-gradient-to-r from-blue-600 to-cyan-600 text-white hover:from-blue-500 hover:to-cyan-500"
             onClick={() => handleOpenGuide('instagram')}
             title="Auto-discover and connect Facebook Pages and Instagram accounts from a single token"
           >
-            <Zap className="w-3.5 h-3.5 text-amber-300" /> 1-Click Auto-Connect
-          </button>
+            <Zap data-icon="inline-start" className="text-amber-300" />
+            1-Click Auto-Connect
+          </Button>
 
-          {/* Connect Meta / Instagram */}
-          <button
-            type="button"
-            className="px-4 py-2 rounded-xl bg-gradient-to-r from-pink-600 to-purple-600 hover:from-pink-500 hover:to-purple-500 text-white text-xs font-bold shadow-lg shadow-pink-500/20 transition-all cursor-pointer flex items-center gap-1.5"
+          <Button
+            className="bg-gradient-to-r from-pink-600 to-rose-600 text-white hover:from-pink-500 hover:to-rose-500"
             onClick={() => connectOAuth('instagram')}
           >
-            <Plus className="w-3.5 h-3.5" /> Meta / Instagram
-          </button>
+            <Plus data-icon="inline-start" />
+            Meta / Instagram
+          </Button>
 
-          {/* Connect YouTube */}
-          <button
-            type="button"
-            className="px-4 py-2 rounded-xl bg-gradient-to-r from-rose-600 to-red-600 hover:from-rose-500 hover:to-red-500 text-white text-xs font-bold shadow-lg shadow-rose-500/20 transition-all cursor-pointer flex items-center gap-1.5"
+          <Button
+            className="bg-rose-600 text-white hover:bg-rose-500"
             onClick={() => connectOAuth('youtube')}
           >
-            <Plus className="w-3.5 h-3.5" /> YouTube
-          </button>
+            <Plus data-icon="inline-start" />
+            YouTube
+          </Button>
 
-          {/* Manual Setup */}
-          <button
-            type="button"
-            className="px-3.5 py-2 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-semibold text-slate-300 transition-all cursor-pointer flex items-center gap-1.5"
-            onClick={openManualModal}
-          >
-            <Key className="w-3.5 h-3.5 text-slate-400" /> Manual Token
-          </button>
+          <Button variant="secondary" onClick={openManualModal}>
+            <Key data-icon="inline-start" />
+            Manual Token
+          </Button>
 
-          {/* YouTube Cookies */}
-          <button
-            type="button"
-            className="px-3.5 py-2 rounded-xl bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/20 text-xs font-semibold text-amber-300 transition-all cursor-pointer flex items-center gap-1.5"
+          <Button
+            variant="warning"
             onClick={() => setShowCookiesModal(true)}
             title="Configure YouTube cookies to bypass bot checks in deployment"
           >
-            <Cookie className="w-3.5 h-3.5 text-amber-400" /> Cookies (Bot Bypass)
-          </button>
+            <Cookie data-icon="inline-start" />
+            Cookies (Bot Bypass)
+          </Button>
 
-          {/* Sync .env */}
-          <button
-            type="button"
-            className="p-2 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-slate-400 hover:text-white transition-all cursor-pointer"
+          <Button
+            variant="secondary"
+            size="icon"
             onClick={syncEnvAccounts}
             title="Import access tokens from local .env"
           >
-            <RefreshCw className="w-4 h-4" />
-          </button>
+            <RefreshCw />
+          </Button>
         </div>
       </div>
 
       {/* Accounts Grid */}
       {accounts.length === 0 ? (
-        <div className="p-16 text-center border border-white/10 rounded-3xl bg-slate-900/30 backdrop-blur-md">
-          <div className="w-16 h-16 rounded-3xl bg-indigo-500/10 border border-indigo-500/20 flex items-center justify-center mx-auto mb-4 text-indigo-400">
-            <Radio className="w-8 h-8" />
-          </div>
-          <h3 className="text-base font-bold text-white">No social accounts connected</h3>
-          <p className="text-xs text-slate-400 mt-1 max-w-sm mx-auto">
-            Authorize your YouTube channel or Instagram/Facebook Page using the buttons above to enable automated short-form reel distribution.
-          </p>
-        </div>
+        <Empty>
+          <EmptyHeader>
+            <EmptyMedia variant="icon">
+              <Radio />
+            </EmptyMedia>
+            <EmptyTitle>No social accounts connected</EmptyTitle>
+            <EmptyDescription>
+              Authorize your YouTube channel or Instagram/Facebook Page using the buttons above to enable automated short-form reel distribution.
+            </EmptyDescription>
+          </EmptyHeader>
+        </Empty>
       ) : (
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+        <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
           {accounts.map((acc) => {
             const isTesting = testingAccountId === acc.id;
 
             return (
-              <div
+              <Card
                 key={acc.id}
-                className="glass-panel p-5 flex flex-col justify-between transition-all duration-300 hover:border-indigo-500/40 hover:shadow-xl hover:shadow-indigo-500/10"
+                className="flex flex-col justify-between p-5 hover:-translate-y-0.5 hover:border-blue-500/40 hover:shadow-xl hover:shadow-blue-500/10"
               >
-                <div>
+                <CardContent className="flex flex-col gap-3 p-0">
                   <div className="flex items-start justify-between gap-3">
-                    <div className="flex items-center gap-3">
+                    <div className="flex items-center gap-3 min-w-0">
                       {acc.avatar_url ? (
-                        <div className="relative">
+                        <div className="relative shrink-0">
                           <img
                             src={acc.avatar_url}
                             alt={acc.alias || acc.name || 'Account'}
-                            className="w-12 h-12 rounded-2xl object-cover border border-white/15"
+                            className="size-12 rounded-2xl border border-border object-cover"
                           />
                           <div
-                            className={`absolute -bottom-1 -right-1 w-5 h-5 rounded-full flex items-center justify-center text-[10px] text-white shadow-md ${acc.platform === 'youtube'
+                            className={cn(
+                              'absolute -bottom-1 -right-1 flex size-5 items-center justify-center rounded-full text-[10px] font-bold text-white shadow-md',
+                              acc.platform === 'youtube'
                                 ? 'bg-red-600'
                                 : acc.platform === 'instagram'
-                                  ? 'bg-pink-600'
-                                  : 'bg-blue-600'
-                              }`}
+                                ? 'bg-pink-600'
+                                : 'bg-blue-600'
+                            )}
                           >
                             {acc.platform === 'youtube' ? 'Y' : acc.platform === 'instagram' ? 'I' : 'F'}
                           </div>
                         </div>
                       ) : (
                         <div
-                          className={`w-12 h-12 rounded-2xl flex items-center justify-center font-bold text-sm ${acc.platform === 'youtube'
-                              ? 'bg-rose-500/15 border border-rose-500/30 text-rose-400'
+                          className={cn(
+                            'flex size-12 shrink-0 items-center justify-center rounded-2xl border text-sm font-bold',
+                            acc.platform === 'youtube'
+                              ? 'border-rose-500/30 bg-rose-500/15 text-rose-400'
                               : acc.platform === 'instagram'
-                                ? 'bg-pink-500/15 border border-pink-500/30 text-pink-400'
-                                : 'bg-blue-500/15 border border-blue-500/30 text-blue-400'
-                            }`}
+                              ? 'border-pink-500/30 bg-pink-500/15 text-pink-400'
+                              : 'border-blue-500/30 bg-blue-500/15 text-blue-400'
+                          )}
                         >
-                          <PlatformIcon platform={acc.platform} className="w-6 h-6" />
+                          <PlatformIcon platform={acc.platform} className="size-6" />
                         </div>
                       )}
 
                       <div className="min-w-0">
-                        <h4 className="text-sm font-bold text-white truncate max-w-[160px]">
+                        <h4 className="max-w-[160px] truncate text-sm font-bold text-foreground">
                           {acc.alias || acc.name || acc.channel_title || acc.page_name || 'Channel'}
                         </h4>
-                        <div className="text-[11px] text-slate-400 capitalize flex items-center gap-1.5 mt-0.5">
+                        <div className="mt-0.5 flex items-center gap-1.5 text-[11px] capitalize text-muted-foreground">
                           <span
-                            className={`w-1.5 h-1.5 rounded-full ${acc.is_valid ? 'bg-emerald-400' : 'bg-amber-400'
-                              }`}
+                            className={cn(
+                              'size-1.5 rounded-full',
+                              acc.is_valid ? 'bg-emerald-400' : 'bg-amber-400'
+                            )}
                           />
                           <span>
                             {acc.platform} {acc.platform === 'youtube' ? 'Shorts' : 'Reels'}
@@ -230,54 +239,51 @@ export const AccountsView: React.FC<AccountsViewProps> = ({ onOpenGuidePage }) =
                       </div>
                     </div>
 
-                    {/* Health Status Pill */}
-                    <span
-                      className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold ${acc.is_valid
-                          ? 'bg-emerald-500/15 text-emerald-400 border border-emerald-500/30'
-                          : 'bg-amber-500/15 text-amber-400 border border-amber-500/30'
-                        }`}
-                    >
+                    <Badge variant={acc.is_valid ? 'success' : 'warning'} className="shrink-0 normal-case">
                       {acc.is_valid ? (
                         <>
-                          <CheckCircle2 className="w-3 h-3 inline mr-1" /> Active
+                          <CheckCircle2 className="size-3" /> Active
                         </>
                       ) : (
                         <>
-                          <AlertTriangle className="w-3 h-3 inline mr-1" /> Check
+                          <AlertTriangle className="size-3" /> Check
                         </>
                       )}
-                    </span>
+                    </Badge>
                   </div>
 
                   {acc.status_message && (
-                    <p className="text-[11px] text-slate-400 mt-3 p-2.5 rounded-xl bg-black/40 border border-white/5 font-mono">
+                    <p className="rounded-xl border border-border bg-black/40 p-2.5 font-mono text-[11px] text-muted-foreground">
                       {acc.status_message}
                     </p>
                   )}
-                </div>
+                </CardContent>
 
-                {/* Card Actions */}
-                <div className="flex items-center gap-2 mt-5 pt-4 border-t border-white/5">
-                  <button
-                    type="button"
-                    className="flex-1 px-3 py-2 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-semibold text-slate-300 hover:text-white transition-all cursor-pointer flex items-center justify-center gap-1.5"
-                    onClick={() => testConnection(acc.id)}
-                    disabled={isTesting}
-                  >
-                    <RotateCw className={`w-3.5 h-3.5 text-indigo-400 ${isTesting ? 'animate-spin' : ''}`} />
-                    {isTesting ? 'Testing...' : 'Test Connection'}
-                  </button>
+                <CardFooter className="mt-4 flex flex-col gap-3 p-0">
+                  <Separator />
+                  <div className="flex w-full items-center gap-2">
+                    <Button
+                      variant="secondary"
+                      className="flex-1"
+                      onClick={() => testConnection(acc.id)}
+                      disabled={isTesting}
+                    >
+                      <RotateCw data-icon="inline-start" className={cn('text-blue-400', isTesting && 'animate-spin')} />
+                      {isTesting ? 'Testing...' : 'Test Connection'}
+                    </Button>
 
-                  <button
-                    type="button"
-                    className="p-2 rounded-xl bg-white/5 hover:bg-rose-500/15 border border-white/10 hover:border-rose-500/30 text-slate-400 hover:text-rose-400 transition-all cursor-pointer"
-                    onClick={() => disconnectAccount(acc.id)}
-                    title="Disconnect account"
-                  >
-                    <Trash2 className="w-4 h-4" />
-                  </button>
-                </div>
-              </div>
+                    <Button
+                      variant="secondary"
+                      size="icon"
+                      className="hover:border-rose-500/30 hover:bg-rose-500/15 hover:text-rose-400"
+                      onClick={() => disconnectAccount(acc.id)}
+                      title="Disconnect account"
+                    >
+                      <Trash2 />
+                    </Button>
+                  </div>
+                </CardFooter>
+              </Card>
             );
           })}
         </div>

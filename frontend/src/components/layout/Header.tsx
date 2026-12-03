@@ -12,10 +12,14 @@ import {
   X,
   Gauge,
 } from 'lucide-react';
-import { useAuthStore } from '../../stores/useAuthStore';
-import { useJobsStore } from '../../stores/useJobsStore';
-import { useLibraryStore } from '../../stores/useLibraryStore';
-import { useAccountsStore } from '../../stores/useAccountsStore';
+import { useAuthStore } from '@/stores/useAuthStore';
+import { useJobsStore } from '@/stores/useJobsStore';
+import { useLibraryStore } from '@/stores/useLibraryStore';
+import { useAccountsStore } from '@/stores/useAccountsStore';
+import { Button } from '@/components/ui/button';
+import { Badge } from '@/components/ui/badge';
+import { Separator } from '@/components/ui/separator';
+import { cn } from '@/lib/utils';
 
 export type AppView = 'studio' | 'jobs' | 'library' | 'accounts' | 'subtitles' | 'viral' | 'guide' | 'speedtest';
 
@@ -48,13 +52,15 @@ export const Header: React.FC<HeaderProps> = ({ currentView, onSwitchView }) => 
       j.status === 'pending' ||
       j.status === 'downloading' ||
       j.status === 'slicing' ||
-      j.status === 'processing'
+      j.status === 'processing' ||
+      j.status === 'uploading' ||
+      j.status === 'running'
   ).length;
 
   interface NavItem {
     id: 'studio' | 'jobs' | 'library' | 'accounts';
     label: string;
-    icon: any;
+    icon: React.ComponentType<{ className?: string }>;
     count: number | null;
     alert?: boolean;
   }
@@ -71,43 +77,48 @@ export const Header: React.FC<HeaderProps> = ({ currentView, onSwitchView }) => 
     setMobileMenuOpen(false);
   };
 
+  const storageMb =
+    typeof storageMetrics?.total_mb === 'number'
+      ? `${storageMetrics.total_mb} MB`
+      : typeof (storageMetrics as any)?.total_storage_mb === 'number'
+      ? `${(storageMetrics as any).total_storage_mb} MB`
+      : 'Storage';
+
   return (
-    <header className="sticky top-0 z-40 w-full backdrop-blur-2xl bg-slate-950/80 border-b border-white/8 transition-all">
-      <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-4">
+    <header className="sticky top-0 z-40 w-full border-b border-border bg-[#090a0f]/85 backdrop-blur-2xl transition-all">
+      <div className="mx-auto flex h-16 max-w-7xl items-center justify-between gap-4 px-4 sm:px-6 lg:px-8">
         {/* Brand Logo */}
-        <div
-          className="flex items-center gap-3 cursor-pointer group select-none"
+        <button
+          type="button"
+          className="group flex cursor-pointer items-center gap-3 text-left select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring rounded-xl"
           onClick={() => handleNavClick('studio')}
         >
-          <div className="w-9 h-9 rounded-xl bg-gradient-to-tr from-indigo-600 via-indigo-500 to-purple-600 flex items-center justify-center text-white shadow-lg shadow-indigo-500/25 group-hover:shadow-indigo-500/40 group-hover:scale-105 transition-all">
-            <Scissors className="w-5 h-5 -rotate-45" />
+          <div className="flex size-9 items-center justify-center rounded-xl bg-gradient-to-tr from-blue-600 to-cyan-500 text-white shadow-lg shadow-blue-500/20 transition-all group-hover:scale-105 group-hover:shadow-blue-500/35">
+            <Scissors className="size-4 -rotate-45" />
           </div>
           <div className="flex items-center gap-2">
-            <span className="text-lg font-black tracking-tight text-white font-['Outfit']">
+            <span className="font-['Outfit'] text-lg font-black tracking-tight text-foreground">
               ClipForge
             </span>
             {currentView === 'subtitles' ? (
-              <span className="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full bg-indigo-500/20 text-indigo-300 border border-indigo-500/30">
-                Subtitle Studio
-              </span>
+              <Badge variant="default">Subtitle Studio</Badge>
             ) : currentView === 'viral' ? (
-              <span className="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full bg-purple-500/20 text-purple-300 border border-purple-500/30">
-                Opus AI Viral
-              </span>
+              <Badge variant="purple">AI Viral</Badge>
             ) : currentView === 'guide' ? (
-              <span className="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full bg-blue-500/20 text-blue-300 border border-blue-500/30">
-                Channel Guide
-              </span>
+              <Badge variant="default">Channel Guide</Badge>
             ) : (
-              <span className="text-[10px] font-black uppercase tracking-wider px-2 py-0.5 rounded-full bg-gradient-to-r from-indigo-500/20 to-purple-500/20 text-indigo-400 border border-indigo-500/30">
+              <Badge variant="outline" className="font-black tracking-widest">
                 STUDIO
-              </span>
+              </Badge>
             )}
           </div>
-        </div>
+        </button>
 
         {/* Desktop Navigation Segmented Control */}
-        <nav className="hidden md:flex items-center p-1 rounded-xl bg-slate-900/80 border border-white/8 shadow-inner">
+        <nav
+          aria-label="Primary Navigation"
+          className="hidden items-center gap-1 rounded-2xl border border-border bg-[#0e1017] p-1 shadow-inner md:flex"
+        >
           {navItems.map((item) => {
             const Icon = item.icon;
             const isActive = activeNavId === item.id;
@@ -116,24 +127,26 @@ export const Header: React.FC<HeaderProps> = ({ currentView, onSwitchView }) => 
               <button
                 key={item.id}
                 type="button"
-                className={`relative px-4 py-1.5 rounded-lg text-xs font-bold transition-all duration-200 flex items-center gap-2 cursor-pointer ${
+                className={cn(
+                  'relative flex cursor-pointer items-center gap-2 rounded-xl px-4 py-1.5 text-xs font-bold transition-all duration-150 active:scale-[0.98]',
                   isActive
-                    ? 'text-white bg-indigo-600 shadow-md shadow-indigo-600/30'
-                    : 'text-slate-400 hover:text-white hover:bg-white/5'
-                }`}
+                    ? 'bg-primary text-primary-foreground shadow-md shadow-blue-500/20'
+                    : 'text-muted-foreground hover:bg-white/5 hover:text-foreground'
+                )}
                 onClick={() => handleNavClick(item.id)}
               >
-                <Icon className={`w-3.5 h-3.5 ${isActive ? 'text-white' : 'text-slate-400'}`} />
+                <Icon className={cn('size-3.5', isActive ? 'text-primary-foreground' : 'text-muted-foreground')} />
                 <span>{item.label}</span>
                 {item.count !== null && (
                   <span
-                    className={`px-1.5 py-0.2 rounded-full text-[10px] font-extrabold ${
+                    className={cn(
+                      'rounded-full px-1.5 py-0.5 font-mono text-[10px] font-extrabold leading-none',
                       item.alert
-                        ? 'bg-pink-500 text-white animate-pulse'
+                        ? 'animate-pulse bg-rose-500 text-white'
                         : isActive
-                        ? 'bg-indigo-950 text-indigo-200'
-                        : 'bg-slate-800 text-slate-300'
-                    }`}
+                        ? 'bg-blue-950/70 text-blue-100'
+                        : 'bg-white/10 text-slate-300'
+                    )}
                   >
                     {item.count}
                   </span>
@@ -144,149 +157,133 @@ export const Header: React.FC<HeaderProps> = ({ currentView, onSwitchView }) => 
         </nav>
 
         {/* Right Header Controls */}
-        <div className="flex items-center gap-2.5 sm:gap-3">
+        <div className="flex items-center gap-2 sm:gap-2.5">
           {/* MongoDB Connection Status Pill */}
-          <div
-            className={`hidden sm:flex items-center gap-2 px-2.5 py-1 rounded-full text-[11px] font-semibold border backdrop-blur-md transition-all ${
-              dbConnected
-                ? 'bg-emerald-950/40 border-emerald-500/30 text-emerald-300'
-                : 'bg-rose-950/40 border-rose-500/30 text-rose-300'
-            }`}
+          <Badge
+            variant={dbConnected ? 'success' : 'destructive'}
+            className="hidden sm:inline-flex normal-case tracking-normal font-semibold py-1"
             title={dbConnected ? 'Connected to MongoDB' : 'MongoDB Offline'}
           >
             <span
-              className={`w-2 h-2 rounded-full ${
+              className={cn(
+                'size-2 rounded-full',
                 dbConnected ? 'bg-emerald-400 animate-pulse' : 'bg-rose-400'
-              }`}
+              )}
             />
             <span className="hidden lg:inline">{dbConnected ? 'MongoDB Active' : 'Offline'}</span>
-          </div>
+          </Badge>
 
           {/* Storage Meter Pill */}
-          <button
-            type="button"
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-900/60 hover:bg-slate-900 border border-white/8 hover:border-indigo-500/30 text-xs text-slate-300 transition-all cursor-pointer"
+          <Button
+            variant="secondary"
+            size="sm"
             onClick={() => handleNavClick('library')}
             title="Click to view Media Library and disk usage"
           >
-            <HardDrive className="w-3.5 h-3.5 text-indigo-400" />
-            <span className="font-mono text-[11px]">
-              {typeof storageMetrics?.total_mb === 'number'
-                ? `${storageMetrics.total_mb} MB`
-                : typeof (storageMetrics as any)?.total_storage_mb === 'number'
-                ? `${(storageMetrics as any).total_storage_mb} MB`
-                : 'Storage'}
-            </span>
-          </button>
+            <HardDrive data-icon="inline-start" className="text-blue-400" />
+            <span className="font-mono text-[11px]">{storageMb}</span>
+          </Button>
 
           {/* Network & Server Speed Test Pill */}
-          <button
-            type="button"
-            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-xs transition-all cursor-pointer ${
-              currentView === 'speedtest'
-                ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-300'
-                : 'bg-slate-900/60 hover:bg-slate-900 border-white/8 hover:border-emerald-500/30 text-slate-300 hover:text-white'
-            }`}
+          <Button
+            variant={currentView === 'speedtest' ? 'success' : 'secondary'}
+            size="sm"
             onClick={() => handleNavClick('speedtest')}
             title="Network and server speed test"
           >
-            <Gauge className="w-3.5 h-3.5 text-emerald-400" />
-            <span className="hidden sm:inline text-[11px]">Speed Test</span>
-          </button>
+            <Gauge data-icon="inline-start" className="text-emerald-400" />
+            <span className="hidden text-[11px] sm:inline">Speed Test</span>
+          </Button>
 
           {/* User Auth Section */}
           {user ? (
             <div className="relative">
-              <div
-                className="flex items-center gap-2 p-1 pl-2 rounded-full bg-slate-900/80 border border-white/10 hover:border-white/20 cursor-pointer transition-all"
+              <button
+                type="button"
+                className="flex cursor-pointer items-center gap-2 rounded-full border border-border bg-[#11131a] p-1 pl-2.5 transition-all hover:border-white/20"
                 onClick={() => setDropdownOpen(!dropdownOpen)}
               >
-                <span className="text-xs font-bold text-white max-w-[90px] truncate hidden sm:inline">
+                <span className="hidden max-w-[90px] truncate text-xs font-bold text-foreground sm:inline">
                   {user.username}
                 </span>
-                <div className="w-7 h-7 rounded-full bg-gradient-to-tr from-indigo-600 to-purple-600 text-white font-bold text-[11px] flex items-center justify-center shadow-md">
+                <div className="flex size-7 items-center justify-center rounded-full bg-gradient-to-tr from-blue-600 to-cyan-500 text-[11px] font-bold text-white shadow-md">
                   {user.username.slice(0, 2).toUpperCase()}
                 </div>
-                <ChevronDown className="w-3 h-3 text-slate-400 mr-1" />
-              </div>
+                <ChevronDown className="mr-1 size-3 text-muted-foreground" />
+              </button>
 
               {dropdownOpen && (
-                <div className="absolute right-0 top-12 w-52 rounded-2xl border border-white/10 bg-slate-950/95 backdrop-blur-xl p-2 shadow-2xl z-50 animate-in fade-in slide-in-from-top-2">
-                  <div className="px-3 py-2 border-b border-white/5 mb-1">
-                    <div className="text-xs font-bold text-white truncate">
+                <div className="absolute right-0 top-12 z-50 w-52 rounded-2xl border border-border bg-popover/95 p-2 shadow-2xl backdrop-blur-xl animate-in fade-in slide-in-from-top-2">
+                  <div className="px-3 py-2">
+                    <div className="truncate text-xs font-bold text-foreground">
                       {user.full_name || user.username}
                     </div>
-                    <div className="text-[10px] text-slate-400 truncate">{user.email}</div>
+                    <div className="truncate text-[10px] text-muted-foreground">{user.email}</div>
                   </div>
-                  <button
-                    type="button"
-                    className="w-full flex items-center gap-2 px-3 py-2 rounded-xl text-xs font-semibold text-rose-400 hover:bg-rose-500/10 transition-colors"
+                  <Separator className="my-1" />
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="w-full justify-start text-rose-400 hover:bg-rose-500/10 hover:text-rose-300"
                     onClick={() => {
                       setDropdownOpen(false);
                       logout();
                     }}
                   >
-                    <LogOut className="w-3.5 h-3.5" /> Log Out
-                  </button>
+                    <LogOut data-icon="inline-start" />
+                    Log Out
+                  </Button>
                 </div>
               )}
             </div>
           ) : (
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                className="px-3 py-1.5 rounded-xl text-xs font-bold text-slate-300 hover:text-white transition-colors"
-                onClick={() => openAuthModal('login')}
-              >
+            <div className="flex items-center gap-1.5">
+              <Button variant="ghost" size="sm" onClick={() => openAuthModal('login')}>
                 Log In
-              </button>
-              <button
-                type="button"
-                className="px-3.5 py-1.5 rounded-xl text-xs font-bold text-white bg-indigo-600 hover:bg-indigo-500 shadow-md shadow-indigo-600/25 transition-all"
-                onClick={() => openAuthModal('signup')}
-              >
+              </Button>
+              <Button size="sm" onClick={() => openAuthModal('signup')}>
                 Sign Up
-              </button>
+              </Button>
             </div>
           )}
 
           {/* Mobile Menu Hamburger */}
-          <button
-            type="button"
-            className="md:hidden p-2 rounded-xl bg-slate-900 border border-white/10 text-slate-400 hover:text-white"
+          <Button
+            variant="secondary"
+            size="icon"
+            className="md:hidden"
             onClick={() => setMobileMenuOpen(!mobileMenuOpen)}
+            aria-label="Toggle navigation menu"
           >
-            {mobileMenuOpen ? <X className="w-4 h-4" /> : <Menu className="w-4 h-4" />}
-          </button>
+            {mobileMenuOpen ? <X /> : <Menu />}
+          </Button>
         </div>
       </div>
 
       {/* Mobile Dropdown Navigation */}
       {mobileMenuOpen && (
-        <div className="md:hidden px-4 py-3 bg-slate-950/95 border-b border-white/10 flex flex-col gap-1.5 animate-in slide-in-from-top-2">
+        <div className="flex flex-col gap-1.5 border-b border-border bg-[#090a0f]/95 px-4 py-3 md:hidden animate-in slide-in-from-top-2">
           {navItems.map((item) => {
             const Icon = item.icon;
             const isActive = activeNavId === item.id;
 
             return (
-              <button
+              <Button
                 key={item.id}
-                type="button"
-                className={`flex items-center justify-between p-2.5 rounded-xl text-xs font-bold ${
-                  isActive ? 'bg-indigo-600 text-white' : 'text-slate-400 hover:bg-white/5'
-                }`}
+                variant={isActive ? 'default' : 'ghost'}
+                className="w-full justify-between"
                 onClick={() => handleNavClick(item.id)}
               >
-                <div className="flex items-center gap-2.5">
-                  <Icon className="w-4 h-4" />
+                <span className="flex items-center gap-2">
+                  <Icon className="size-4" />
                   <span>{item.label}</span>
-                </div>
+                </span>
                 {item.count !== null && (
-                  <span className="px-2 py-0.5 rounded-full text-[10px] bg-slate-900 text-white">
+                  <Badge variant={isActive ? 'secondary' : 'outline'} className="font-mono">
                     {item.count}
-                  </span>
+                  </Badge>
                 )}
-              </button>
+              </Button>
             );
           })}
         </div>
