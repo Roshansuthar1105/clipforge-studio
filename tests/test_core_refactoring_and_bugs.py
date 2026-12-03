@@ -149,6 +149,7 @@ class TestSecurityAndBugFixes(unittest.TestCase):
             cues,
             style={
                 "highlight_mode": "active_word",
+                "highlight_style": "color",
                 "highlight_color": "#FACC15",
                 "primary_color": "#FFFFFF",
                 "uppercase": False,
@@ -169,6 +170,103 @@ class TestSecurityAndBugFixes(unittest.TestCase):
         )
         self.assertNotIn("&H0015CCFA&}", ass_disabled)
         self.assertIn("hello secret world", ass_disabled)
+
+    def test_ass_active_word_non_overlapping_events_exact_pos_and_pop(self):
+        from services.subtitle_service import build_ass_content
+
+        # Overlapping / out-of-order Whisper words + multiple cues
+        cues = [
+            {
+                "start": 1.0,
+                "end": 2.0,
+                "text": "fast punch line",
+                "words": [
+                    {"word": "fast", "start": 1.00, "end": 1.45},
+                    {"word": "punch", "start": 1.35, "end": 1.75},
+                    {"word": "line", "start": 1.70, "end": 2.05},
+                ],
+            },
+            {
+                "start": 1.98,
+                "end": 3.0,
+                "text": "next cue",
+                "words": [
+                    {"word": "next", "start": 1.98, "end": 2.40},
+                    {"word": "cue", "start": 2.40, "end": 3.00},
+                ],
+            },
+        ]
+
+        ass = build_ass_content(
+            cues,
+            style={
+                "highlight_mode": "active_word",
+                "highlight_style": "pop",
+                "position_percent": 50,
+                "uppercase": False,
+            },
+        )
+        # Exact pixel anchor at 50% of 1920 = 960
+        self.assertIn("\\an5\\pos(540,960)", ass)
+        # Pop animation tag present on active word
+        self.assertIn("\\fscx108\\fscy108", ass)
+
+        # Parse all Layer-0 Dialogue start/end timestamps and verify zero overlap
+        def _to_sec(ts: str) -> float:
+            h, m, s = ts.split(":")
+            return int(h) * 3600 + int(m) * 60 + float(s)
+
+        intervals = []
+        for line in ass.splitlines():
+            if line.startswith("Dialogue: 0,"):
+                parts = line.split(",", 3)
+                intervals.append((_to_sec(parts[1]), _to_sec(parts[2])))
+
+        self.assertGreaterEqual(len(intervals), 4)
+        for idx in range(len(intervals) - 1):
+            self.assertLess(intervals[idx][0], intervals[idx][1])
+            self.assertLessEqual(intervals[idx][1], intervals[idx + 1][0])
+
+    def test_convert_cues_to_hinglish_preserves_acoustic_word_timings(self):
+        from services import transcription_service as ts
+
+        cues = [
+            {
+                "start": 0.0,
+                "end": 4.0,
+                "text": "भाई ये देखो",
+                "words": [
+                    {"word": "भाई", "start": 1.50, "end": 1.80, "is_highlighted": True},
+                    {"word": "ये", "start": 1.80, "end": 2.00, "is_highlighted": False},
+                    {"word": "देखो", "start": 2.00, "end": 3.80, "is_highlighted": False},
+                ],
+            }
+        ]
+        with patch.object(ts, "convert_text_to_hinglish_batch", return_value=["bhai ye dekho"]):
+            res = ts.convert_cues_to_hinglish(cues)
+
+        self.assertEqual(len(res), 1)
+        words = res[0]["words"]
+        self.assertEqual([w["word"] for w in words], ["bhai", "ye", "dekho"])
+        # Must preserve Whisper's real onset at 1.50s (not 0.0s linear stretch!) & manual highlight
+        self.assertAlmostEqual(words[0]["start"], 1.50, places=2)
+        self.assertAlmostEqual(words[0]["end"], 1.80, places=2)
+        self.assertTrue(words[0].get("is_highlighted"))
+        self.assertAlmostEqual(words[2]["end"], 3.80, places=2)
+
+    def test_voice_synced_chunks_preserve_highlights_and_avoid_single_word_orphan(self):
+        from services.transcription_service import create_voice_synced_word_chunks
+
+        words = [
+            {"word": "one", "start": 0.0, "end": 0.3, "is_highlighted": False},
+            {"word": "two", "start": 0.3, "end": 0.6, "is_highlighted": True},
+            {"word": "three", "start": 0.6, "end": 0.9, "is_highlighted": False},
+            {"word": "four", "start": 0.9, "end": 1.2, "is_highlighted": False},
+        ]
+        chunks = create_voice_synced_word_chunks(words, max_words=3)
+        # 4 words with max_words=3 and no pause should balance (2+2) instead of (3+1 orphan flash)
+        self.assertEqual([len(c["words"]) for c in chunks], [2, 2])
+        self.assertTrue(chunks[0]["words"][1]["is_highlighted"])
 
     def test_update_job_does_not_regress_or_overwrite_cancelled(self):
         job_id = "unit_test_cancel_guard"

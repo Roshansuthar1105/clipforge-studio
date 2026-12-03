@@ -68,16 +68,73 @@ def _safe_float(val: Any, default: float = 0.0) -> float:
         return default
 
 
-def synthesize_word_timestamps(text: str, start: Any, end: Any) -> List[Dict[str, Any]]:
+def normalize_word_timings(
+    words: List[Dict[str, Any]],
+    min_start: Optional[float] = None,
+    max_end: Optional[float] = None,
+    min_dur: float = 0.05,
+) -> List[Dict[str, Any]]:
     """
-    Synthesize word-level timestamps proportionally by character length
-    when Whisper word timestamps are missing or text was manually edited.
-    Guarantees millisecond timestamps for each individual word.
+    Ensure word timestamps are non-inverted, strictly monotonic, and non-overlapping.
+    Preserves extra keys such as `is_highlighted`.
+    """
+    cleaned: List[Dict[str, Any]] = []
+    for raw in words:
+        w_text = str(raw.get("word", "")).strip()
+        if not w_text:
+            continue
+        entry = dict(raw)
+        entry["word"] = w_text
+        st = _safe_float(raw.get("start"), 0.0)
+        en = _safe_float(raw.get("end"), st + min_dur)
+        if min_start is not None:
+            st = max(min_start, st)
+        if max_end is not None and max_end > (min_start or 0.0):
+            en = min(max_end, en)
+            st = min(st, max(min_start or 0.0, max_end - min_dur))
+        if en < st + min_dur:
+            en = st + min_dur
+            if max_end is not None and en > max_end:
+                en = max_end
+        entry["start"] = round(st, 3)
+        entry["end"] = round(max(st + 0.01, en), 3)
+        cleaned.append(entry)
+
+    if not cleaned:
+        return []
+
+    cleaned.sort(key=lambda w: w["start"])
+    for idx in range(len(cleaned) - 1):
+        cur = cleaned[idx]
+        nxt = cleaned[idx + 1]
+        if cur["end"] > nxt["start"]:
+            mid = round((cur["end"] + nxt["start"]) / 2.0, 3)
+            # Clamp midpoint so neither word collapses to zero duration
+            low_bound = round(cur["start"] + min_dur, 3)
+            high_bound = round(max(low_bound, nxt["end"] - min_dur), 3)
+            boundary = max(low_bound, min(high_bound, mid))
+            cur["end"] = boundary
+            if nxt["start"] < boundary:
+                nxt["start"] = boundary
+            if nxt["end"] <= nxt["start"]:
+                nxt["end"] = round(nxt["start"] + min_dur, 3)
+
+    return cleaned
+
+
+def synthesize_word_timestamps(
+    text: str,
+    start: Any,
+    end: Any,
+    existing_words: Optional[List[Dict[str, Any]]] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Synthesize or align word-level timestamps by character weight while preserving
+    existing acoustic word timings and highlight flags whenever available.
     """
     if not text:
         return []
     clean_text = str(text).replace("\n", " ").replace("\\N", " ").strip()
-    # Strip brackets/asterisks for timing calculation
     clean_words = [w for w in clean_text.split() if w]
     if not clean_words:
         return []
@@ -86,6 +143,20 @@ def synthesize_word_timestamps(text: str, start: Any, end: Any) -> List[Dict[str
     end_f = _safe_float(end, start_f + 1.0)
     if end_f <= start_f:
         end_f = start_f + 1.0
+
+    if existing_words:
+        norm_orig = normalize_word_timings(existing_words)
+        if len(norm_orig) == len(clean_words):
+            aligned: List[Dict[str, Any]] = []
+            for tok, orig in zip(clean_words, norm_orig):
+                item = dict(orig)
+                item["word"] = tok
+                aligned.append(item)
+            return aligned
+        if norm_orig:
+            start_f = norm_orig[0]["start"]
+            end_f = max(start_f + 0.1, norm_orig[-1]["end"])
+
     duration = end_f - start_f
 
     # Weight proportional to length of word (min 2 chars)
@@ -95,20 +166,23 @@ def synthesize_word_timestamps(text: str, start: Any, end: Any) -> List[Dict[str
     result: List[Dict[str, Any]] = []
     cur_time = start_f
     for idx, (w, weight) in enumerate(zip(clean_words, weights)):
-        w_dur = max(0.08, duration * (weight / total_weight))
-        w_start = round(cur_time, 2)
+        w_dur = max(0.06, duration * (weight / total_weight))
+        w_start = round(cur_time, 3)
         if idx == len(clean_words) - 1:
-            w_end = round(end_f, 2)
+            w_end = round(end_f, 3)
         else:
-            w_end = round(min(end_f, cur_time + w_dur), 2)
-        result.append({
+            w_end = round(min(end_f, cur_time + w_dur), 3)
+        entry: Dict[str, Any] = {
             "word": w,
             "start": w_start,
-            "end": max(round(w_start + 0.05, 2), w_end)
-        })
+            "end": max(round(w_start + 0.05, 3), w_end),
+        }
+        if existing_words and idx < len(existing_words) and existing_words[idx].get("is_highlighted"):
+            entry["is_highlighted"] = True
+        result.append(entry)
         cur_time += w_dur
 
-    return result
+    return normalize_word_timings(result, min_start=start_f, max_end=end_f)
 
 
 HALLUCINATION_PATTERNS = [
@@ -244,15 +318,18 @@ def create_voice_synced_word_chunks(
             full_cues.append(c)
         return full_cues
 
-    # Extract flat list of word-timestamp objects
+    # Extract flat list of word-timestamp objects, preserving highlight flags
     all_words: List[Dict[str, Any]] = []
     if cues_or_words and "word" in cues_or_words[0] and "start" in cues_or_words[0]:
         for w in cues_or_words:
-            all_words.append({
+            item = {
                 "word": str(w.get("word", "")).strip(),
-                "start": round(float(w.get("start", 0.0)), 2),
-                "end": round(float(w.get("end", 0.0)), 2),
-            })
+                "start": round(float(w.get("start", 0.0)), 3),
+                "end": round(float(w.get("end", 0.0)), 3),
+            }
+            if w.get("is_highlighted"):
+                item["is_highlighted"] = True
+            all_words.append(item)
     else:
         for cue in cues_or_words:
             c_words = cue.get("words")
@@ -266,18 +343,22 @@ def create_voice_synced_word_chunks(
             for w in c_words:
                 w_str = str(w.get("word", "")).strip()
                 if w_str:
-                    all_words.append({
+                    item = {
                         "word": w_str,
-                        "start": round(float(w.get("start", c_start)), 2),
-                        "end": round(float(w.get("end", c_end)), 2),
-                    })
+                        "start": round(float(w.get("start", c_start)), 3),
+                        "end": round(float(w.get("end", c_end)), 3),
+                    }
+                    if w.get("is_highlighted") or cue.get("is_highlighted") or cue.get("highlighted"):
+                        item["is_highlighted"] = True
+                    all_words.append(item)
 
-    # Sanitize hallucinated word sequences from word stream
+    # Sanitize hallucinated word sequences and enforce strict monotonic timings
     all_words = sanitize_word_list(all_words)
     all_words = [
         w for w in all_words
         if w.get("word") and not is_hallucinated_prompt_segment(w.get("word", ""))
     ]
+    all_words = normalize_word_timings(all_words)
     if not all_words:
         return []
 
@@ -294,32 +375,46 @@ def create_voice_synced_word_chunks(
         st = chunk_words[0]["start"]
         en = chunk_words[-1]["end"]
 
-        # Natural boundary extension: if gap to next word is tiny (<0.35s), extend end to next word
-        # so there is zero black screen / subtitle flicker between word bites
+        # Bridge tiny natural gaps (<0.30s) cleanly without overlapping next chunk
         if next_word is not None:
             gap = next_word["start"] - en
-            if 0.0 <= gap < 0.35:
+            if 0.0 <= gap < 0.30:
                 en = next_word["start"]
 
         chunks.append({
             "id": len(chunks),
-            "start": round(st, 2),
-            "end": round(max(st + 0.1, en), 2),
+            "start": round(st, 3),
+            "end": round(max(st + 0.08, en), 3),
             "text": chunk_text,
             "words": [dict(w) for w in chunk_words]
         })
 
+    def _ends_phrase(w_obj: Dict[str, Any], following_w: Optional[Dict[str, Any]]) -> bool:
+        if w_obj["word"].rstrip().endswith((".", "!", "?", "—", ":")):
+            return True
+        return following_w is not None and (following_w["start"] - w_obj["end"] >= 0.40)
+
+    total_words = len(all_words)
     for i, word in enumerate(all_words):
         current_chunk.append(word)
-        next_w = all_words[i + 1] if i + 1 < len(all_words) else None
+        next_w = all_words[i + 1] if i + 1 < total_words else None
+        after_next = all_words[i + 2] if i + 2 < total_words else None
+        after_two = all_words[i + 3] if i + 3 < total_words else None
 
         should_break = False
         if len(current_chunk) >= max_words:
             should_break = True
-        elif word["word"].rstrip().endswith((".", "!", "?", "—", ":")):
+        elif _ends_phrase(word, next_w):
             should_break = True
-        elif next_w is not None and (next_w["start"] - word["end"] >= 0.40):
-            # Speaker took a natural breath or pause
+        elif (
+            max_words >= 3
+            and len(current_chunk) == max_words - 1
+            and next_w is not None
+            and after_next is not None
+            and not _ends_phrase(next_w, after_next)
+            and (after_two is None or _ends_phrase(after_next, after_two))
+        ):
+            # Look-ahead balancing: split (N-1 + 2) instead of stranding a 1-word orphan flash
             should_break = True
 
         if should_break:
@@ -328,6 +423,10 @@ def create_voice_synced_word_chunks(
 
     if current_chunk:
         _finalize_chunk(current_chunk, None)
+
+    for idx in range(len(chunks) - 1):
+        if chunks[idx]["end"] > chunks[idx + 1]["start"]:
+            chunks[idx]["end"] = chunks[idx + 1]["start"]
 
     return chunks
 
@@ -769,16 +868,17 @@ def convert_cues_to_hinglish(cues: List[Dict[str, Any]]) -> List[Dict[str, Any]]
         c_copy["text"] = hing_text
         c_start = _safe_float(cue.get("start"), 0.0)
         c_end = _safe_float(cue.get("end"), c_start + 1.0)
-        # Re-synthesize word timestamps for new Hinglish words so ASS active-word
-        # illumination and frontend preview use Hinglish words without Devanagari
-        c_copy["words"] = synthesize_word_timestamps(hing_text, c_start, c_end)
+        # Preserve Whisper acoustic word intervals & manual highlight flags cleanly
+        c_copy["words"] = synthesize_word_timestamps(
+            hing_text, c_start, c_end, existing_words=cue.get("words")
+        )
         converted_cues.append(c_copy)
     return converted_cues
 
 
 def convert_transcript_to_hinglish(transcript: Dict[str, Any], video_id: Optional[str] = None) -> Dict[str, Any]:
     """
-    Convert an entire transcript to Hinglish, regenerate segment word timestamps,
+    Convert an entire transcript to Hinglish, preserve/align word timestamps,
     and cache on disk and MongoDB.
     """
     segments = transcript.get("segments", [])
@@ -794,7 +894,9 @@ def convert_transcript_to_hinglish(transcript: Dict[str, Any], video_id: Optiona
         s_copy["text"] = h_text
         seg_st = _safe_float(s.get("start"), 0.0)
         seg_en = _safe_float(s.get("end"), seg_st + 1.0)
-        s_copy["words"] = synthesize_word_timestamps(h_text, seg_st, seg_en)
+        s_copy["words"] = synthesize_word_timestamps(
+            h_text, seg_st, seg_en, existing_words=s.get("words")
+        )
         new_segments.append(s_copy)
 
     new_transcript = dict(transcript)

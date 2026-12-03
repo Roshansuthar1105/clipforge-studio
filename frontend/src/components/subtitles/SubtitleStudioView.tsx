@@ -25,7 +25,7 @@ import {
 } from 'lucide-react';
 import { useSubtitleStore, STYLE_PRESETS } from '../../stores/useSubtitleStore';
 import { apiClient, showToast } from '../../api/client';
-import { cleanHighlightToken, isWordPreviewHighlighted, normalizeSubtitleStyle, syncCueWords } from '../../utils/clipUtils';
+import { cleanHighlightToken, getWordPreviewState, normalizeSubtitleStyle, syncCueWords } from '../../utils/clipUtils';
 
 interface SubtitleStudioViewProps {
   onBack: () => void;
@@ -139,6 +139,20 @@ export const SubtitleStudioView: React.FC<SubtitleStudioViewProps> = ({ onBack }
       }
     }
   };
+
+  // 60fps word-by-word highlight sync during playback (HTML5 onTimeUpdate is only ~4Hz)
+  useEffect(() => {
+    if (!isPlaying) return;
+    let rafId = 0;
+    const tick = () => {
+      if (videoRef.current) {
+        setCurrentTime(videoRef.current.currentTime);
+      }
+      rafId = requestAnimationFrame(tick);
+    };
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, [isPlaying, setCurrentTime]);
 
   const handleSeek = (newTime: number) => {
     if (videoRef.current) {
@@ -299,6 +313,8 @@ export const SubtitleStudioView: React.FC<SubtitleStudioViewProps> = ({ onBack }
               playsInline
               preload="metadata"
               onTimeUpdate={handleTimeUpdate}
+              onPlay={() => setIsPlaying(true)}
+              onPause={() => setIsPlaying(false)}
               onEnded={() => setIsPlaying(false)}
               className="w-full h-full object-cover"
             />
@@ -381,24 +397,31 @@ export const SubtitleStudioView: React.FC<SubtitleStudioViewProps> = ({ onBack }
                     paintOrder: 'stroke fill',
                     WebkitTextStroke:
                       style.outline_width > 0
-                        ? `${Math.max(0.3, style.outline_width * previewScale)}px ${style.outline_color}`
+                        ? `${Math.max(0.6, style.outline_width * previewScale * 1.35)}px ${style.outline_color}`
                         : 'none',
-                    textShadow: `${Math.max(0.5, 1.0 * previewScale).toFixed(1)}px ${Math.max(0.5, 1.5 * previewScale).toFixed(1)}px 1px rgba(0,0,0,0.9)`,
+                    textShadow: `${Math.max(0.8, 1.4 * previewScale).toFixed(1)}px ${Math.max(0.8, 1.8 * previewScale).toFixed(1)}px 2px rgba(0,0,0,0.92)`,
                   }}
                 >
                   {activeCue.words && activeCue.words.length > 0 ? (
                     activeCue.words.map((w, wIdx) => {
-                      const isHighlighted = isWordPreviewHighlighted(w, currentTime, style);
+                      const { isHighlighted, isSpokenActive } = getWordPreviewState(w, currentTime, style);
                       const cleanWord = cleanHighlightToken(w.word).word;
+                      const hlStyle = style.highlight_style || 'pop';
+                      const isPop = hlStyle === 'pop' && isSpokenActive;
+                      const isPill = hlStyle === 'pill' && isSpokenActive;
 
                       return (
                         <span
                           key={wIdx}
                           style={{
                             color: isHighlighted ? style.highlight_color : style.text_color,
+                            backgroundColor: isPill ? 'rgba(0,0,0,0.72)' : 'transparent',
+                            borderRadius: isPill ? '6px' : undefined,
+                            padding: isPill ? '0 4px' : undefined,
+                            transform: isPop ? 'scale(1.08)' : 'scale(1)',
                             marginRight: '5px',
                             display: 'inline-block',
-                            transition: 'color 0.05s ease',
+                            transition: 'color 0.04s linear, transform 0.08s ease-out',
                           }}
                         >
                           {cleanWord}
@@ -627,6 +650,69 @@ export const SubtitleStudioView: React.FC<SubtitleStudioViewProps> = ({ onBack }
                 </label>
               </div>
             </div>
+
+            {/* Word Highlight Animation Effect, Font Family & Outline Thickness */}
+            <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
+              <div className="sm:col-span-2 p-2.5 rounded-2xl bg-slate-950/50 border border-white/5 flex items-center justify-between gap-2">
+                <span className="text-[11px] text-slate-400 font-semibold whitespace-nowrap">Effect</span>
+                <div className="flex items-center gap-1">
+                  {(
+                    [
+                      ['pop', 'Pop + Glow'],
+                      ['color', 'Glow Only'],
+                      ['pill', 'Pill Box'],
+                    ] as const
+                  ).map(([effKey, label]) => {
+                    const isActive = (style.highlight_style || 'pop') === effKey;
+                    return (
+                      <button
+                        key={effKey}
+                        type="button"
+                        onClick={() => setStyleValue('highlight_style', effKey)}
+                        className={`px-2 py-1 rounded-lg text-[10px] font-bold transition-all cursor-pointer ${
+                          isActive
+                            ? 'bg-amber-500 text-black shadow-sm'
+                            : 'bg-white/5 text-slate-400 hover:text-white'
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="p-2.5 rounded-2xl bg-slate-950/50 border border-white/5 flex items-center justify-between gap-2">
+                <span className="text-[11px] text-slate-400 font-semibold">Font</span>
+                <select
+                  value={style.font_family}
+                  onChange={(e) => setStyleValue('font_family', e.target.value)}
+                  className="bg-slate-900 border border-white/10 rounded-lg px-2 py-1 text-[11px] text-white outline-none cursor-pointer"
+                >
+                  {['Arial Black', 'Impact', 'Segoe UI', 'Verdana', 'Georgia', 'Arial'].map((fontOpt) => (
+                    <option key={fontOpt} value={fontOpt}>
+                      {fontOpt}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="p-2.5 rounded-2xl bg-slate-950/50 border border-white/5">
+                <div className="flex items-center justify-between text-[11px] text-slate-400 font-semibold mb-1">
+                  <span>Outline</span>
+                  <strong className="text-white font-mono">{style.outline_width}</strong>
+                </div>
+                <input
+                  type="range"
+                  min="0"
+                  max="8"
+                  step="0.5"
+                  value={style.outline_width}
+                  onChange={(e) => setStyleValue('outline_width', +e.target.value)}
+                  className="w-full accent-indigo-500 cursor-pointer"
+                />
+              </div>
+            </div>
           </div>
 
           {/* Sub-Tabs: Bulk Text vs Cue-by-Cue vs Add Text on Video */}
@@ -800,6 +886,14 @@ export const SubtitleStudioView: React.FC<SubtitleStudioViewProps> = ({ onBack }
                       </div>
 
                       <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          className="p-1.5 rounded-lg bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-500/30 text-indigo-300 transition-colors cursor-pointer"
+                          onClick={() => handleSeek(cue.start)}
+                          title="Jump preview to this cue"
+                        >
+                          <Play className="w-3 h-3 fill-current" />
+                        </button>
                         <button
                           type="button"
                           className="px-2.5 py-1 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-[10px] font-semibold text-slate-300 transition-all cursor-pointer"

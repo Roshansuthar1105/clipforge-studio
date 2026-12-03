@@ -129,12 +129,14 @@ def _normalize_subtitle_styles(raw_styles: Optional[Dict[str, Any]]) -> Dict[str
     """Normalize legacy/frontend subtitle style keys into a consistent dictionary."""
     styles = dict(raw_styles or {})
     styles.setdefault("highlight_mode", "active_word")
+    hl_style = str(styles.get("highlight_style") or "pop").lower()
+    styles["highlight_style"] = hl_style if hl_style in ("color", "pop", "pill") else "pop"
     styles.setdefault("words_per_screen", 3)
     styles.setdefault("text_color", styles.get("primary_color", "#FFFFFF"))
     styles.setdefault("primary_color", styles.get("text_color", "#FFFFFF"))
     styles.setdefault("font_name", styles.get("font_family", "Arial Black"))
     styles.setdefault("font_family", styles.get("font_name", "Arial Black"))
-    styles.setdefault("outline_width", 0.5)
+    styles.setdefault("outline_width", 3.0)
     styles.setdefault("font_size", 48)
     styles.setdefault("shadow_depth", 1.5)
     styles.setdefault("highlight_color", "#FACC15")

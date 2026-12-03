@@ -216,6 +216,7 @@ export interface SubtitleStyle {
   primary_color?: string;
   highlight_color: string;
   highlight_mode?: 'active_word' | 'static' | 'disabled';
+  highlight_style?: 'color' | 'pop' | 'pill';
   outline_color: string;
   outline_width: number;
   shadow_depth?: number;

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  calculateMaxClipsForRange,
   cleanBaseClipTitle,
   escapeRegExp,
   extractPartNumber,
@@ -116,4 +117,45 @@ test('isWordPreviewHighlighted respects highlight_mode across active_word, stati
 
   assert.equal(isWordPreviewHighlighted(manualWord, 0.5, { highlight_mode: 'disabled' }), false);
   assert.equal(isWordPreviewHighlighted(activeWord, 0.5, { highlight_mode: 'disabled' }), false);
+});
+
+test('calculateMaxClipsForRange computes max clips from duration range and clipLength', () => {
+  assert.equal(calculateMaxClipsForRange(0, 600, 60), 10);
+  assert.equal(calculateMaxClipsForRange(0, 600, 30), 20);
+  assert.equal(calculateMaxClipsForRange(60, 240, 45), 4);
+  assert.equal(calculateMaxClipsForRange(0, 2000, 15), 100);
+  assert.equal(calculateMaxClipsForRange(0, 0, 60, 300), 5);
+});
+
+test('normalizeSubtitleStyle handles highlight_style and upgrades legacy outline default', () => {
+  const baseStyle: SubtitleStyle = {
+    preset_name: 'hormozi',
+    font_family: 'Arial Black',
+    font_size: 48,
+    text_color: '#FFFFFF',
+    primary_color: '#FFFFFF',
+    highlight_color: '#FACC15',
+    highlight_mode: 'active_word',
+    highlight_style: 'pop',
+    outline_color: '#000000',
+    outline_width: 3,
+    shadow_depth: 1.5,
+    position_preset: 'safe',
+    position_percent: 83,
+    position_y: 1594,
+    uppercase: true,
+    words_per_screen: 3,
+  };
+
+  const normalized = normalizeSubtitleStyle({ highlight_style: 'pill', outline_width: 4 }, baseStyle);
+  assert.equal(normalized.highlight_style, 'pill');
+  assert.equal(normalized.outline_width, 4);
+
+  // Overlapping word timestamps must be monotonic after syncCueWords
+  const synced = syncCueWords('one two', 0, 2, [
+    { word: 'one', start: 0.2, end: 1.4, is_highlighted: true },
+    { word: 'two', start: 1.1, end: 2.0, is_highlighted: false },
+  ]);
+  assert.ok(synced[0].end <= synced[1].start);
+  assert.equal(synced[0].is_highlighted, true);
 });

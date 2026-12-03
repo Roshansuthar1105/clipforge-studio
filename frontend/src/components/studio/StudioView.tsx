@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { useStudioStore } from '../../stores/useStudioStore';
 import { useJobsStore } from '../../stores/useJobsStore';
+import { calculateMaxClipsForRange } from '../../utils/clipUtils';
 
 export const StudioView: React.FC = () => {
   const {
@@ -403,37 +404,55 @@ export const StudioView: React.FC = () => {
               </div>
             </div>
 
-            <div className="p-4 rounded-2xl bg-slate-900/50 border border-white/5 flex flex-col gap-3">
-              <div className="flex justify-between items-center text-xs font-bold">
-                <span className="text-slate-300">Max Clips to Generate</span>
-                <span className="text-indigo-400 font-mono text-sm">{maxClips}</span>
-              </div>
-              <input
-                type="range"
-                min="1"
-                max="20"
-                step="1"
-                value={maxClips}
-                onChange={(e) => setMaxClips(+e.target.value)}
-                className="w-full accent-indigo-500"
-              />
-              <div className="flex gap-1.5">
-                {[1, 3, 5, 10].map((count) => (
-                  <button
-                    key={count}
-                    type="button"
-                    className={`px-2.5 py-1 rounded-lg text-xs font-bold transition-all ${
-                      maxClips === count
-                        ? 'bg-indigo-600 text-white'
-                        : 'bg-slate-800/80 text-slate-400 hover:text-white'
-                    }`}
-                    onClick={() => setMaxClips(count)}
-                  >
-                    {count} {count === 1 ? 'clip' : 'clips'}
-                  </button>
-                ))}
-              </div>
-            </div>
+            {(() => {
+              const maxAllowedClips = calculateMaxClipsForRange(
+                startTime,
+                endTime,
+                clipLength,
+                metadata?.duration || 300
+              );
+              const displayedClips = Math.min(maxClips, maxAllowedClips);
+              const isAtMax = displayedClips === maxAllowedClips;
+
+              return (
+                <div className="p-4 rounded-2xl bg-slate-900/50 border border-white/5 flex flex-col gap-3">
+                  <div className="flex justify-between items-center text-xs font-bold">
+                    <span className="text-slate-300">Max Clips to Generate</span>
+                    <div className="flex items-center gap-2">
+                      {isAtMax && (
+                        <span className="px-2 py-0.5 rounded-md bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 text-[10px] font-bold">
+                          = MAX
+                        </span>
+                      )}
+                      <span className="text-indigo-400 font-mono text-sm">{displayedClips}</span>
+                    </div>
+                  </div>
+                  <input
+                    type="range"
+                    min="1"
+                    max={maxAllowedClips}
+                    step="1"
+                    value={displayedClips}
+                    onChange={(e) => setMaxClips(+e.target.value)}
+                    className="w-full accent-indigo-500"
+                  />
+                  <div className="flex items-center justify-between text-[11px] text-slate-400">
+                    <span>
+                      Auto max {maxAllowedClips} {maxAllowedClips === 1 ? 'clip' : 'clips'} at {clipLength}s each
+                    </span>
+                    {!isAtMax && (
+                      <button
+                        type="button"
+                        className="px-2 py-0.5 rounded-lg bg-indigo-600/20 hover:bg-indigo-600/30 text-indigo-300 border border-indigo-500/30 font-bold cursor-pointer transition-all"
+                        onClick={() => setMaxClips(maxAllowedClips)}
+                      >
+                        = Max ({maxAllowedClips})
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })()}
           </div>
 
           {/* Framing mode cards */}

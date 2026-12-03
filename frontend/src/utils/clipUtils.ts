@@ -66,6 +66,12 @@ export function normalizeSubtitleStyle(
         ? 'active_word'
         : (defaultStyle.highlight_mode ?? 'active_word');
 
+  const rawHighlightStyle = raw.highlight_style;
+  const highlightStyle: 'color' | 'pop' | 'pill' =
+    rawHighlightStyle === 'color' || rawHighlightStyle === 'pop' || rawHighlightStyle === 'pill'
+      ? rawHighlightStyle
+      : (defaultStyle.highlight_style ?? 'pop');
+
   return {
     ...defaultStyle,
     ...(raw as Partial<SubtitleStyle>),
@@ -75,6 +81,7 @@ export function normalizeSubtitleStyle(
     primary_color: primaryColor,
     highlight_color: (raw.highlight_color as string) || defaultStyle.highlight_color,
     highlight_mode: highlightMode,
+    highlight_style: highlightStyle,
     outline_color: (raw.outline_color as string) || defaultStyle.outline_color,
     outline_width: typeof raw.outline_width === 'number' ? raw.outline_width : defaultStyle.outline_width,
     shadow_depth: typeof raw.shadow_depth === 'number' ? raw.shadow_depth : defaultStyle.shadow_depth,
@@ -89,6 +96,50 @@ export function cleanHighlightToken(token: string): { word: string; marked: bool
   const hadAsterisk = token.startsWith('*') && token.endsWith('*') && token.length > 2;
   const cleaned = token.replace(/[[\]*]/g, '').trim();
   return { word: cleaned, marked: hadBracket || hadAsterisk };
+}
+
+export function normalizeWordTimings(
+  words: SubtitleWord[],
+  minStart?: number,
+  maxEnd?: number,
+  minDur: number = 0.05
+): SubtitleWord[] {
+  const cleaned = words
+    .map((w) => {
+      let st = Number.isFinite(w.start) ? w.start : 0;
+      let en = Number.isFinite(w.end) ? w.end : st + minDur;
+      if (minStart !== undefined) st = Math.max(minStart, st);
+      if (maxEnd !== undefined && maxEnd > (minStart ?? 0)) {
+        en = Math.min(maxEnd, en);
+        st = Math.min(st, Math.max(minStart ?? 0, maxEnd - minDur));
+      }
+      if (en < st + minDur) {
+        en = st + minDur;
+        if (maxEnd !== undefined && en > maxEnd) en = maxEnd;
+      }
+      return {
+        ...w,
+        start: +st.toFixed(3),
+        end: +Math.max(st + 0.01, en).toFixed(3),
+      };
+    })
+    .filter((w) => w.word.trim().length > 0)
+    .sort((a, b) => a.start - b.start);
+
+  for (let i = 0; i < cleaned.length - 1; i++) {
+    const cur = cleaned[i];
+    const nxt = cleaned[i + 1];
+    if (cur.end > nxt.start) {
+      const mid = +((cur.end + nxt.start) / 2).toFixed(3);
+      const low = +(cur.start + minDur).toFixed(3);
+      const high = +Math.max(low, nxt.end - minDur).toFixed(3);
+      const boundary = Math.max(low, Math.min(high, mid));
+      cur.end = boundary;
+      if (nxt.start < boundary) nxt.start = boundary;
+      if (nxt.end <= nxt.start) nxt.end = +(nxt.start + minDur).toFixed(3);
+    }
+  }
+  return cleaned;
 }
 
 export function syncCueWords(
@@ -106,24 +157,40 @@ export function syncCueWords(
 
   const safeStart = Math.max(0, start);
   const safeEnd = Math.max(safeStart + 0.1, end);
-  const step = (safeEnd - safeStart) / rawTokens.length;
-  const reuseTimings = existingWords && existingWords.length === rawTokens.length;
+  const normOrig = existingWords ? normalizeWordTimings(existingWords, safeStart, safeEnd) : [];
+  const reuseTimings = normOrig.length === rawTokens.length;
+  const spanStart = normOrig.length > 0 ? normOrig[0].start : safeStart;
+  const spanEnd = normOrig.length > 0 ? Math.max(spanStart + 0.1, normOrig[normOrig.length - 1].end) : safeEnd;
+  const step = (spanEnd - spanStart) / rawTokens.length;
 
-  return rawTokens.map((tok, idx) => {
-    const prevByIdx = existingWords?.[idx];
-    const prevMatched =
-      prevByIdx && cleanHighlightToken(prevByIdx.word).word.toLowerCase() === tok.word.toLowerCase()
-        ? prevByIdx
-        : prevByIdx;
-    const isHighlighted = tok.marked || Boolean(prevMatched?.is_highlighted);
+  const built = rawTokens.map((tok, idx) => {
+    const prevByIdx = normOrig[idx];
+    const isHighlighted = tok.marked || Boolean(prevByIdx?.is_highlighted);
 
     return {
       word: tok.word,
-      start: reuseTimings && prevByIdx ? prevByIdx.start : +(safeStart + idx * step).toFixed(3),
-      end: reuseTimings && prevByIdx ? prevByIdx.end : +(safeStart + (idx + 1) * step).toFixed(3),
+      start: reuseTimings && prevByIdx ? prevByIdx.start : +(spanStart + idx * step).toFixed(3),
+      end: reuseTimings && prevByIdx ? prevByIdx.end : +(spanStart + (idx + 1) * step).toFixed(3),
       is_highlighted: isHighlighted,
     };
   });
+
+  return normalizeWordTimings(built, safeStart, safeEnd);
+}
+
+export function getWordPreviewState(
+  word: SubtitleWord,
+  currentTime: number,
+  style: Pick<SubtitleStyle, 'highlight_mode'>
+): { isHighlighted: boolean; isSpokenActive: boolean } {
+  const mode = style.highlight_mode || 'active_word';
+  if (mode === 'disabled') return { isHighlighted: false, isSpokenActive: false };
+  if (mode === 'static') return { isHighlighted: Boolean(word.is_highlighted), isSpokenActive: false };
+  const isSpokenActive = currentTime >= word.start && currentTime <= word.end;
+  return {
+    isHighlighted: Boolean(word.is_highlighted) || isSpokenActive,
+    isSpokenActive,
+  };
 }
 
 export function isWordPreviewHighlighted(
@@ -131,11 +198,19 @@ export function isWordPreviewHighlighted(
   currentTime: number,
   style: Pick<SubtitleStyle, 'highlight_mode'>
 ): boolean {
-  const mode = style.highlight_mode || 'active_word';
-  if (mode === 'disabled') return false;
-  if (mode === 'static') return Boolean(word.is_highlighted);
-  const isWordActive = currentTime >= word.start && currentTime <= word.end;
-  return Boolean(word.is_highlighted) || isWordActive;
+  return getWordPreviewState(word, currentTime, style).isHighlighted;
+}
+
+export function calculateMaxClipsForRange(
+  startTime: number,
+  endTime: number,
+  clipLength: number,
+  fallbackDuration: number = 300
+): number {
+  const safeClipLen = Math.max(1, clipLength || 60);
+  const effectiveDuration =
+    endTime > startTime ? endTime - startTime : Math.max(safeClipLen, fallbackDuration || 300);
+  return Math.min(100, Math.max(1, Math.ceil(effectiveDuration / safeClipLen)));
 }
 
 export function escapeRegExp(str: string): string {

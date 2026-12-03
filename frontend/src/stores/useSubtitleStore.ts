@@ -1,7 +1,7 @@
 import { create } from 'zustand';
 import type { SubtitleCue, SubtitleStyle, SubtitleWord, TextOverlayConfig } from '../types';
 import { apiClient, showToast } from '../api/client';
-import { escapeRegExp, normalizeSubtitleStyle, syncCueWords } from '../utils/clipUtils';
+import { escapeRegExp, normalizeSubtitleStyle, normalizeWordTimings, syncCueWords } from '../utils/clipUtils';
 
 let activeSubtitlePollTimer: ReturnType<typeof setInterval> | null = null;
 function clearSubtitlePollTimer() {
@@ -19,8 +19,9 @@ export const STYLE_PRESETS: Record<string, Partial<SubtitleStyle>> = {
     text_color: '#FFFFFF',
     primary_color: '#FFFFFF',
     highlight_color: '#FACC15', // Vibrant Yellow
+    highlight_style: 'pop',
     outline_color: '#000000',
-    outline_width: 0.5,
+    outline_width: 3,
     shadow_depth: 1.5,
     uppercase: true,
   },
@@ -31,8 +32,9 @@ export const STYLE_PRESETS: Record<string, Partial<SubtitleStyle>> = {
     text_color: '#FFFFFF',
     primary_color: '#FFFFFF',
     highlight_color: '#06B6D4', // Electric Cyan
+    highlight_style: 'pop',
     outline_color: '#000000',
-    outline_width: 0.5,
+    outline_width: 3,
     shadow_depth: 1.5,
     uppercase: true,
   },
@@ -43,8 +45,9 @@ export const STYLE_PRESETS: Record<string, Partial<SubtitleStyle>> = {
     text_color: '#FFFFFF',
     primary_color: '#FFFFFF',
     highlight_color: '#EF4444', // Punchy Red
+    highlight_style: 'pop',
     outline_color: '#000000',
-    outline_width: 0.75,
+    outline_width: 3.5,
     shadow_depth: 1.5,
     uppercase: true,
   },
@@ -55,20 +58,22 @@ export const STYLE_PRESETS: Record<string, Partial<SubtitleStyle>> = {
     text_color: '#22C55E', // Glowing Green
     primary_color: '#22C55E',
     highlight_color: '#EC4899', // Bright Pink
+    highlight_style: 'color',
     outline_color: '#052e16',
-    outline_width: 0.5,
+    outline_width: 3,
     shadow_depth: 1.5,
     uppercase: true,
   },
   minimal: {
     preset_name: 'minimal',
-    font_family: 'Arial',
+    font_family: 'Segoe UI',
     font_size: 44,
     text_color: '#FFFFFF',
     primary_color: '#FFFFFF',
     highlight_color: '#93C5FD', // Soft Blue
+    highlight_style: 'color',
     outline_color: '#1E293B',
-    outline_width: 0.4,
+    outline_width: 2,
     shadow_depth: 1.0,
     uppercase: false,
   },
@@ -82,8 +87,9 @@ export const DEFAULT_STYLE: SubtitleStyle = {
   primary_color: '#FFFFFF',
   highlight_color: '#FACC15',
   highlight_mode: 'active_word',
+  highlight_style: 'pop',
   outline_color: '#000000',
-  outline_width: 0.5,
+  outline_width: 3,
   shadow_depth: 1.5,
   position_preset: 'safe',
   position_percent: 83,
@@ -522,11 +528,26 @@ export const useSubtitleStore = create<SubtitleState>((set, get) => ({
 
   shiftAllCues: (seconds) => {
     set((state) => ({
-      cues: state.cues.map((c) => ({
-        ...c,
-        start: Math.max(0, +(c.start + seconds).toFixed(3)),
-        end: Math.max(0.1, +(c.end + seconds).toFixed(3)),
-      })),
+      cues: state.cues.map((c) => {
+        const nextStart = Math.max(0, +(c.start + seconds).toFixed(3));
+        const nextEnd = Math.max(nextStart + 0.1, +(c.end + seconds).toFixed(3));
+        const nextWords = c.words
+          ? c.words.map((w) => {
+              const ws = Math.max(0, +(w.start + seconds).toFixed(3));
+              return {
+                ...w,
+                start: ws,
+                end: Math.max(ws + 0.05, +(w.end + seconds).toFixed(3)),
+              };
+            })
+          : undefined;
+        return {
+          ...c,
+          start: nextStart,
+          end: nextEnd,
+          words: nextWords,
+        };
+      }),
     }));
     showToast(`Shifted all subtitles by ${seconds > 0 ? '+' : ''}${seconds}s`, 'info');
   },
@@ -554,34 +575,70 @@ export const useSubtitleStore = create<SubtitleState>((set, get) => ({
 
   rechunkWordsPerScreen: (wordsCount) => {
     set((state) => {
-      // Re-chunk cues proportionally into target words per screen
-      const allWords: SubtitleWord[] = [];
+      const rawWords: SubtitleWord[] = [];
       state.cues.forEach((cue) => {
         if (cue.words && cue.words.length > 0) {
-          allWords.push(...cue.words);
+          rawWords.push(...cue.words);
         } else {
-          const parts = cue.text.split(' ');
-          const step = (cue.end - cue.start) / Math.max(1, parts.length);
-          parts.forEach((p, i) => {
-            allWords.push({
-              word: p,
-              start: +(cue.start + i * step).toFixed(3),
-              end: +(cue.start + (i + 1) * step).toFixed(3),
-            });
-          });
+          rawWords.push(...syncCueWords(cue.text, cue.start, cue.end));
         }
       });
 
+      const allWords = normalizeWordTimings(rawWords);
       const newCues: SubtitleCue[] = [];
-      for (let i = 0; i < allWords.length; i += wordsCount) {
-        const chunk = allWords.slice(i, i + wordsCount);
-        if (chunk.length === 0) continue;
+      let current: SubtitleWord[] = [];
+
+      const endsPhrase = (w: SubtitleWord, next?: SubtitleWord) =>
+        /[.!?:—]$/.test(w.word.trim()) || (next !== undefined && next.start - w.end >= 0.4);
+
+      for (let i = 0; i < allWords.length; i++) {
+        const w = allWords[i];
+        current.push(w);
+        const nextW = allWords[i + 1];
+        const afterNext = allWords[i + 2];
+        const afterTwo = allWords[i + 3];
+
+        let shouldBreak = false;
+        if (current.length >= wordsCount) {
+          shouldBreak = true;
+        } else if (endsPhrase(w, nextW)) {
+          shouldBreak = true;
+        } else if (
+          wordsCount >= 3 &&
+          current.length === wordsCount - 1 &&
+          nextW &&
+          afterNext &&
+          !endsPhrase(nextW, afterNext) &&
+          (!afterTwo || endsPhrase(afterNext, afterTwo))
+        ) {
+          shouldBreak = true;
+        }
+
+        if (shouldBreak) {
+          const st = current[0].start;
+          let en = current[current.length - 1].end;
+          if (nextW && nextW.start - en >= 0 && nextW.start - en < 0.3) {
+            en = nextW.start;
+          }
+          newCues.push({
+            index: newCues.length + 1,
+            start: st,
+            end: Math.max(st + 0.08, en),
+            text: current.map((cw) => cw.word).join(' '),
+            words: [...current],
+          });
+          current = [];
+        }
+      }
+
+      if (current.length > 0) {
+        const st = current[0].start;
         newCues.push({
           index: newCues.length + 1,
-          start: chunk[0].start,
-          end: chunk[chunk.length - 1].end,
-          text: chunk.map((w) => w.word).join(' '),
-          words: chunk,
+          start: st,
+          end: Math.max(st + 0.08, current[current.length - 1].end),
+          text: current.map((cw) => cw.word).join(' '),
+          words: [...current],
         });
       }
 

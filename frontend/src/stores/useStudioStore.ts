@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import type { DownloadItem, VideoMetadata, ViralMoment } from '../types';
 import { apiClient, showToast } from '../api/client';
+import { calculateMaxClipsForRange } from '../utils/clipUtils';
 
 function extractLocalDownloadFilename(input: string): string | null {
   const trimmed = (input || '').trim();
@@ -103,7 +104,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
 
   setUrl: (url) => set({ url, sourceFile: extractLocalDownloadFilename(url) }),
 
-  clearUrl: () => set({
+  clearUrl: () => set((state) => ({
     url: '',
     sourceFile: null,
     metadata: null,
@@ -111,8 +112,9 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     titleText: '',
     startTime: 0,
     endTime: 0,
+    maxClips: calculateMaxClipsForRange(0, 0, state.clipLength, 300),
     viralMoments: []
-  }),
+  })),
 
   loadDownloadedVideos: async () => {
     set({ isLoadingDownloads: true });
@@ -131,6 +133,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     try {
       const meta = await apiClient.getDownloadInfo(cleanName);
       const cleanTitle = cleanVideoTitle(meta.title || cleanName);
+      const nextDuration = meta.duration || 300;
       set({
         url: meta.url || '',
         sourceFile: meta.source_file || cleanName,
@@ -138,7 +141,8 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         cached: true,
         titleText: cleanTitle,
         startTime: 0,
-        endTime: meta.duration || 300,
+        endTime: nextDuration,
+        maxClips: calculateMaxClipsForRange(0, nextDuration, get().clipLength),
         viralMoments: [],
         isLoadingPreview: false,
       });
@@ -165,6 +169,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       const cacheCheck = await apiClient.checkCache(trimmed).catch(() => ({ cached: false }));
       const cleanTitle = cleanVideoTitle(meta.title || '');
 
+      const nextDuration = meta.duration || 300;
       set({
         url: trimmed,
         sourceFile: null,
@@ -172,7 +177,8 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         cached: !!cacheCheck.cached,
         titleText: cleanTitle,
         startTime: 0,
-        endTime: meta.duration || 300,
+        endTime: nextDuration,
+        maxClips: calculateMaxClipsForRange(0, nextDuration, get().clipLength),
         viralMoments: [],
         isLoadingPreview: false,
       });
@@ -185,17 +191,36 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   },
 
   setSlicingMode: (mode) => set({ slicingMode: mode }),
-  setTimelineRange: (start, end) => set({ startTime: start, endTime: end }),
-
-  setTimelinePreset: (preset) => {
-    const total = get().metadata?.duration || 300;
-    if (preset === '30s') set({ startTime: 0, endTime: Math.min(30, total) });
-    else if (preset === '60s') set({ startTime: 0, endTime: Math.min(60, total) });
-    else if (preset === '3m') set({ startTime: 0, endTime: Math.min(180, total) });
-    else if (preset === 'full') set({ startTime: 0, endTime: total });
+  setTimelineRange: (start, end) => {
+    const { clipLength, metadata } = get();
+    set({
+      startTime: start,
+      endTime: end,
+      maxClips: calculateMaxClipsForRange(start, end, clipLength, metadata?.duration || 300),
+    });
   },
 
-  setClipLength: (seconds) => set({ clipLength: seconds }),
+  setTimelinePreset: (preset) => {
+    const { metadata, clipLength } = get();
+    const total = metadata?.duration || 300;
+    let nextEnd = total;
+    if (preset === '30s') nextEnd = Math.min(30, total);
+    else if (preset === '60s') nextEnd = Math.min(60, total);
+    else if (preset === '3m') nextEnd = Math.min(180, total);
+    set({
+      startTime: 0,
+      endTime: nextEnd,
+      maxClips: calculateMaxClipsForRange(0, nextEnd, clipLength, total),
+    });
+  },
+
+  setClipLength: (seconds) => {
+    const { startTime, endTime, metadata } = get();
+    set({
+      clipLength: seconds,
+      maxClips: calculateMaxClipsForRange(startTime, endTime, seconds, metadata?.duration || 300),
+    });
+  },
   setMaxClips: (count) => set({ maxClips: count }),
   setSelectedStyle: (style) => set({ selectedStyle: style }),
   setTitleText: (titleText) => set({ titleText }),
