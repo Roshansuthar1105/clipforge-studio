@@ -84,7 +84,7 @@ def sync_accounts_from_env(auto: bool = False, user_id: Optional[str] = None) ->
             if resp.status_code == 200:
                 data = resp.json()
                 page_name = data.get("name") or page_name
-                pic_data = data.get("picture", {}).get("data", {})
+                pic_data = (data.get("picture") or {}).get("data") or {}
                 if pic_data.get("url"):
                     avatar_url = pic_data["url"]
         except Exception:

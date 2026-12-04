@@ -244,20 +244,3 @@ def get_job_status(job_id: str):
         raise HTTPException(status_code=404, detail="Publish job not found")
     return status
 
-
-class GenerateCaptionRequest(BaseModel):
-    title: str = ""
-    platform: str = "youtube"
-    context: str = ""
-
-
-@router.post("/generate-caption")
-def generate_caption(req: GenerateCaptionRequest):
-    """Generate platform-specific hook, description, and 5-10 hashtags using Groq LLM."""
-    from services.viral_moment_service import generate_publish_caption_with_ai
-    return generate_publish_caption_with_ai(
-        title=req.title,
-        platform=req.platform,
-        context=req.context,
-    )
-

@@ -13,6 +13,7 @@ import secrets
 import hashlib
 import datetime
 import logging
+import threading
 from typing import Optional, Dict, Any, List
 from pathlib import Path
 from dotenv import load_dotenv
@@ -27,34 +28,44 @@ MONGODB_URI = os.getenv("MONGODB_URI", "mongodb://localhost:27017/clipforge")
 
 _client: Optional[pymongo.MongoClient] = None
 _db = None
+_db_lock = threading.Lock()
 
 
 def get_db():
     global _client, _db
     if _db is not None:
         return _db
-    try:
-        _client = pymongo.MongoClient(MONGODB_URI, serverSelectionTimeoutMS=2000)
-        # Verify connection
-        _client.admin.command("ping")
-        # Extract database name from URI, default to 'clipforge'
-        parsed_db_name = pymongo.uri_parser.parse_uri(MONGODB_URI).get("database") or "clipforge"
-        _db = _client[parsed_db_name]
-        logger.info("Connected to MongoDB successfully: %s", parsed_db_name)
+    with _db_lock:
+        if _db is not None:
+            return _db
+        try:
+            _client = pymongo.MongoClient(MONGODB_URI, serverSelectionTimeoutMS=2000)
+            # Verify connection
+            _client.admin.command("ping")
+            # Extract database name from URI, default to 'clipforge'
+            parsed_db_name = pymongo.uri_parser.parse_uri(MONGODB_URI).get("database") or "clipforge"
+            _db = _client[parsed_db_name]
+            logger.info("Connected to MongoDB successfully: %s", parsed_db_name)
 
-        # Ensure indexes
-        _db.users.create_index("username", unique=True)
-        _db.users.create_index("email", unique=True)
-        _db.sessions.create_index("token", unique=True)
-        _db.sessions.create_index("expires_at", expireAfterSeconds=0)
-        _db.accounts.create_index([("user_id", pymongo.ASCENDING), ("id", pymongo.ASCENDING)])
-        _db.jobs.create_index([("user_id", pymongo.ASCENDING), ("created_at", pymongo.DESCENDING)])
-        _db.jobs.create_index("id", unique=True)
-        _db.youtube_cookies.create_index("user_id", unique=True)
-        return _db
-    except Exception as exc:
-        logger.warning("MongoDB connection failed (%s); fallback mode enabled.", exc)
-        return None
+            # Ensure indexes
+            _db.users.create_index("username", unique=True)
+            try:
+                existing_idx = _db.users.index_information().get("email_1")
+                if existing_idx and not existing_idx.get("sparse"):
+                    _db.users.drop_index("email_1")
+            except Exception:
+                pass
+            _db.users.create_index("email", unique=True, sparse=True)
+            _db.sessions.create_index("token", unique=True)
+            _db.sessions.create_index("expires_at", expireAfterSeconds=0)
+            _db.accounts.create_index([("user_id", pymongo.ASCENDING), ("id", pymongo.ASCENDING)])
+            _db.jobs.create_index([("user_id", pymongo.ASCENDING), ("created_at", pymongo.DESCENDING)])
+            _db.jobs.create_index("id", unique=True)
+            _db.youtube_cookies.create_index("user_id", unique=True)
+            return _db
+        except Exception as exc:
+            logger.warning("MongoDB connection failed (%s); fallback mode enabled.", exc)
+            return None
 
 
 def is_db_connected() -> bool:
@@ -91,7 +102,7 @@ def create_user(username: str, email: str, password: str, name: str = "") -> Dic
         raise RuntimeError("MongoDB is not connected")
 
     username = username.strip().lower()
-    email = email.strip().lower()
+    email = (email or "").strip().lower()
 
     if not username or not password:
         raise ValueError("Username and password are required")
@@ -110,12 +121,13 @@ def create_user(username: str, email: str, password: str, name: str = "") -> Dic
         "_id": user_id,
         "id": user_id,
         "username": username,
-        "email": email,
         "name": name.strip() or username.capitalize(),
         "password_hash": pwd_hash,
         "salt": salt,
         "created_at": now,
     }
+    if email:
+        user_doc["email"] = email
 
     db.users.insert_one(user_doc)
     return {
@@ -132,7 +144,9 @@ def authenticate_user(username_or_email: str, password: str) -> Optional[Dict[st
     if db is None:
         return None
 
-    query = username_or_email.strip().lower()
+    query = (username_or_email or "").strip().lower()
+    if not query:
+        return None
     user = db.users.find_one({"$or": [{"username": query}, {"email": query}]})
     if not user:
         return None
@@ -143,7 +157,7 @@ def authenticate_user(username_or_email: str, password: str) -> Optional[Dict[st
     return {
         "id": user["id"],
         "username": user["username"],
-        "email": user.get("email", ""),
+        "email": user.get("email") or "",
         "name": user.get("name", user["username"]),
         "created_at": user.get("created_at"),
     }
@@ -192,7 +206,7 @@ def get_user_by_token(token: str) -> Optional[Dict[str, Any]]:
     return {
         "id": user["id"],
         "username": user["username"],
-        "email": user.get("email", ""),
+        "email": user.get("email") or "",
         "name": user.get("name", user["username"]),
         "created_at": user.get("created_at"),
     }

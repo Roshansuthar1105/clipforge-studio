@@ -75,7 +75,7 @@ export const apiClient = {
     const res = await api.get(`/api/preview?url=${encodeURIComponent(url)}`);
     return res.data;
   },
-  async checkCache(url: string): Promise<{ cached: boolean; filename?: string; title?: string }> {
+  async checkCache(url: string): Promise<{ cached: boolean; file?: string; filename?: string; video_id?: string | null; title?: string }> {
     const res = await api.get(`/api/cache-check?url=${encodeURIComponent(url)}`);
     return res.data;
   },
@@ -127,7 +127,7 @@ export const apiClient = {
     const res = await api.delete(`/api/jobs/${encodeURIComponent(jobId)}`);
     return res.data;
   },
-  async clearCompletedJobs(): Promise<{ deleted: number }> {
+  async clearCompletedJobs(): Promise<{ success: boolean; message: string }> {
     const res = await api.delete('/api/jobs');
     return res.data;
   },
@@ -159,8 +159,9 @@ export const apiClient = {
     const res = await api.get('/api/media/storage');
     return res.data;
   },
-  async cleanMedia(target: 'downloads' | 'clips' | 'all'): Promise<{ freed_mb: number }> {
-    const res = await api.delete(`/api/media/${target}`);
+  async cleanMedia(target: 'downloads' | 'clips' | 'all'): Promise<{ success?: boolean; deleted_count?: number; freed_mb: number; message?: string }> {
+    const suffix = target === 'clips' ? '?confirm_all=true' : '';
+    const res = await api.delete(`/api/media/${target}${suffix}`);
     return res.data;
   },
 
@@ -318,12 +319,15 @@ export const apiClient = {
     const res = await api.post(`/api/subtitles/clips/${encodeURIComponent(clipName)}/subtitles/save`, payload);
     return res.data;
   },
-  async autoSyncSubtitles(clipName: string): Promise<{ cues: SubtitleCue[] }> {
-    const res = await api.post(`/api/subtitles/clips/${encodeURIComponent(clipName)}/subtitles/auto-sync`);
+  async autoSyncSubtitles(clipName: string): Promise<{ cues: SubtitleCue[]; count?: number; message?: string }> {
+    const res = await api.post(`/api/subtitles/clips/${encodeURIComponent(clipName)}/subtitles/auto-sync`, {});
     return res.data;
   },
-  async translateSubtitles(clipName: string): Promise<{ cues: SubtitleCue[]; caption?: string; full_text?: string }> {
-    const res = await api.post(`/api/subtitles/clips/${encodeURIComponent(clipName)}/subtitles/translate`);
+  async translateSubtitles(
+    clipName: string,
+    mode: 'english' | 'hinglish' = 'english'
+  ): Promise<{ cues: SubtitleCue[]; caption?: string; full_text?: string; transcript?: string }> {
+    const res = await api.post(`/api/subtitles/clips/${encodeURIComponent(clipName)}/subtitles/translate?mode=${encodeURIComponent(mode)}`);
     return res.data;
   },
   async hinglishSubtitles(clipName: string, payload?: { cues?: SubtitleCue[] }): Promise<{ cues: SubtitleCue[]; caption?: string; transcript?: string }> {
@@ -400,7 +404,7 @@ export const apiClient = {
     min_duration?: number;
     max_duration?: number;
     force_refresh?: boolean;
-  }): Promise<{ moments: ViralMoment[]; source_title?: string; duration?: number }> {
+  }): Promise<{ moments: ViralMoment[]; total?: number; cached?: boolean; source_title?: string; duration?: number }> {
     const res = await api.post('/api/viral-moments/detect', payload);
     return res.data;
   },

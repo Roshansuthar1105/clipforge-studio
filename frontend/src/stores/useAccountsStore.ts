@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import type { Account } from '../types';
 import { apiClient, showToast } from '../api/client';
+import { useAuthStore } from './useAuthStore';
 
 interface AccountsState {
   accounts: Account[];
@@ -120,7 +121,9 @@ export const useAccountsStore = create<AccountsState>((set, get) => ({
   },
 
   connectOAuth: (platform: 'youtube' | 'instagram') => {
-    const endpoint = platform === 'youtube' ? '/accounts/youtube/login' : '/accounts/instagram/login';
+    const baseEndpoint = platform === 'youtube' ? '/accounts/youtube/login' : '/accounts/instagram/login';
+    const userId = useAuthStore.getState().user?.id;
+    const endpoint = userId ? `${baseEndpoint}?user_id=${encodeURIComponent(userId)}` : baseEndpoint;
     const width = 600;
     const height = 700;
     const left = window.screen.width / 2 - width / 2;

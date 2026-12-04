@@ -4,12 +4,15 @@ accounts/instagram_oauth.py — Meta Graph API OAuth & Instagram Account helpers
 
 import os
 import datetime
+import logging
 from pathlib import Path
 from typing import Optional
 import requests
 from dotenv import load_dotenv
 
 from services.url_utils import resolve_oauth_redirect_uri
+
+logger = logging.getLogger("clipforge.instagram_oauth")
 
 ENV_PATH = Path(__file__).resolve().parent.parent / ".env"
 load_dotenv(ENV_PATH)
@@ -162,7 +165,7 @@ def fetch_meta_pages_and_instagram(token: str) -> dict:
                 page_id = p.get("id")
                 page_name = p.get("name")
                 page_token = p.get("access_token", token)
-                page_pic = (p.get("picture", {}) or {}).get("data", {}).get("url")
+                page_pic = ((p.get("picture") or {}).get("data") or {}).get("url")
 
                 result["facebook_pages"].append({
                     "page_id": page_id,
@@ -181,8 +184,8 @@ def fetch_meta_pages_and_instagram(token: str) -> dict:
                         "access_token": page_token,
                         "page_id": page_id,
                     })
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("Failed fetching /me/accounts from Meta Graph API: %s", exc)
 
     # 2. If nothing found via /me/accounts, try querying /me directly (works if token is already a Page Token)
     if not result["facebook_pages"] and not result["instagram_accounts"]:
@@ -197,7 +200,7 @@ def fetch_meta_pages_and_instagram(token: str) -> dict:
                 data = resp.json()
                 page_id = data.get("id")
                 page_name = data.get("name")
-                page_pic = (data.get("picture", {}) or {}).get("data", {}).get("url")
+                page_pic = ((data.get("picture") or {}).get("data") or {}).get("url")
 
                 result["facebook_pages"].append({
                     "page_id": page_id,
@@ -216,8 +219,8 @@ def fetch_meta_pages_and_instagram(token: str) -> dict:
                         "access_token": token,
                         "page_id": page_id,
                     })
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Failed fetching /me page info from Meta Graph API: %s", exc)
 
     return result
 

@@ -376,6 +376,13 @@ def _watch_publish_job(
                 logger.warning("Scheduled post '%s' failed: %s", schedule_id, error)
             return
 
+    _update_post_status(schedule_id, "failed", {
+        "last_stage": "publishing",
+        "failed_stage": "publishing",
+        "error_message": "Publish job monitoring timed out after 10 minutes",
+    })
+    logger.warning("Scheduled post '%s' monitoring timed out", schedule_id)
+
 
 def pause_scheduled_post(schedule_id: str) -> Dict[str, Any]:
     """Pause a pending or actively publishing scheduled post."""
@@ -390,10 +397,7 @@ def pause_scheduled_post(schedule_id: str) -> Dict[str, Any]:
         raise ValueError(f"Cannot pause scheduled post in '{cur_status}' state")
 
     if cur_status == "publishing" and post.get("publish_job_id"):
-        try:
-            pause_publish_job(post["publish_job_id"], is_batch=False)
-        except Exception:
-            pass
+        pause_publish_job(post["publish_job_id"], is_batch=False)
 
     _update_post_status(schedule_id, "paused", {"last_stage": cur_status})
     return get_scheduled_post(schedule_id) or {**post, "status": "paused", "last_stage": cur_status}

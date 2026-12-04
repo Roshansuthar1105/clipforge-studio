@@ -146,6 +146,11 @@ def extract_video_id(url_or_filename: str) -> Optional[str]:
         vid = parsed.path.split("/shorts/")[1].split("/")[0].split("?")[0]
         return vid if len(vid) == 11 else None
 
+    for marker in ("/live/", "/embed/", "/v/"):
+        if marker in parsed.path:
+            vid = parsed.path.split(marker)[1].split("/")[0].split("?")[0]
+            return vid if len(vid) == 11 else None
+
     vids = parse_qs(parsed.query).get("v", [])
     if vids:
         vid = vids[0]

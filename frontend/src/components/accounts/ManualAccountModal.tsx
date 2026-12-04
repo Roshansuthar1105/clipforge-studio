@@ -19,10 +19,9 @@ export const ManualAccountModal: React.FC = () => {
     e.preventDefault();
     await manualConnect({
       platform,
-      name,
+      alias: name,
       access_token: token,
-      account_id: accountId,
-      page_id: pageId,
+      channel_id: accountId || pageId || undefined,
     });
   };
 

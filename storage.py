@@ -7,6 +7,7 @@ and local.
 """
 
 import json
+import os
 import threading
 from pathlib import Path
 
@@ -14,7 +15,7 @@ from pathlib import Path
 # File paths
 # ──────────────────────────────────────────────────────────────────────────────
 
-_DATA_DIR = Path(__file__).resolve().parent / "data"
+_DATA_DIR = Path(os.getenv("DATA_DIR", str(Path(__file__).resolve().parent / "data"))).resolve()
 
 ACCOUNTS_FILE = _DATA_DIR / "accounts.json"
 HISTORY_FILE  = _DATA_DIR / "publish_history.json"
@@ -127,10 +128,11 @@ def upsert_account(account: dict, user_id: str | None = None) -> None:
 
 
 def delete_account(account_id: str, user_id: str | None = None) -> bool:
+    db_deleted = False
     try:
         import db
         if db.is_db_connected():
-            db.db_delete_account(account_id, user_id)
+            db_deleted = bool(db.db_delete_account(account_id, user_id))
     except Exception:
         pass
 
@@ -142,7 +144,8 @@ def delete_account(account_id: str, user_id: str | None = None) -> bool:
         data["accounts"] = new_list
         return True
 
-    return bool(update_json(ACCOUNTS_FILE, _apply, {"accounts": []}))
+    json_deleted = bool(update_json(ACCOUNTS_FILE, _apply, {"accounts": []}))
+    return db_deleted or json_deleted
 
 
 # ──────────────────────────────────────────────────────────────────────────────

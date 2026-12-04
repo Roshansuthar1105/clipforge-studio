@@ -22,7 +22,9 @@ from routers.auth_router import get_current_user_optional
 from services.ytdlp_utils import (
     yt_dlp_options_context,
     clean_ytdlp_error,
-    get_youtube_client_chains,
+    get_youtube_attempt_plan,
+    unwrap_ytdlp_info,
+    pick_most_relevant_ytdlp_error,
 )
 from services.media_utils import VIDEO_EXTENSIONS, extract_video_id, find_file_in_dir
 from services.viral_moment_service import (
@@ -84,9 +86,9 @@ def _download_youtube_for_viral(
         "restrictfilenames": True,
         "windowsfilenames": True,
     }
-    client_candidates = get_youtube_client_chains()
-    last_dl_err: Optional[Exception] = None
-    for attempt_uid, attempt_fallback in ((user_id, True), (None, False)):
+    attempt_plan = get_youtube_attempt_plan(user_id=user_id)
+    dl_errors: List[Exception] = []
+    for attempt_uid, attempt_fallback, client_candidates in attempt_plan:
         for dl_clients in client_candidates:
             try:
                 with yt_dlp_options_context(
@@ -96,22 +98,31 @@ def _download_youtube_for_viral(
                     allow_env_fallback=attempt_fallback,
                 ) as ydl_opts:
                     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                        info = ydl.extract_info(url.strip(), download=True)
+                        raw_info = ydl.extract_info(url.strip(), download=True)
+                        info = unwrap_ytdlp_info(raw_info)
+                        if not info:
+                            raise RuntimeError("yt-dlp returned empty video metadata")
                         video_title = info.get("title", "Video Source")
                         resolved_id = info.get("id", video_id)
                         prepared = ydl.prepare_filename(info)
-                        target_video = Path(prepared)
-                        if not target_video.exists():
-                            target_video = target_video.with_suffix(".mp4")
-                        if not target_video.exists() and resolved_id:
+                        guessed = Path(prepared)
+                        candidates = [
+                            guessed,
+                            guessed.with_suffix(".mp4"),
+                            guessed.with_suffix(".mkv"),
+                            guessed.with_suffix(".webm"),
+                        ]
+                        target_video = next((c for c in candidates if c.exists() and c.stat().st_size > 0), None)
+                        if not target_video and resolved_id:
                             target_video = _find_source_in_downloads(resolved_id)
                         if target_video and target_video.exists():
                             return target_video, video_title, resolved_id
             except Exception as dl_err:
-                last_dl_err = dl_err
+                dl_errors.append(dl_err)
                 continue
 
-    raise RuntimeError(clean_ytdlp_error(last_dl_err or "Unknown download failure"))
+    best_err = pick_most_relevant_ytdlp_error(dl_errors, "Unknown download failure")
+    raise RuntimeError(clean_ytdlp_error(best_err))
 
 
 def _normalize_viral_headings(moments: List[Dict[str, Any]]) -> List[Dict[str, Any]]:

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
   Flame,
@@ -38,8 +38,25 @@ export const ViralMomentsView: React.FC<ViralMomentsViewProps> = ({
   const [burnSubtitles, setBurnSubtitles] = useState(true);
   const [creatingId, setCreatingId] = useState<number | null>(null);
   const { startJobPolling } = useJobsStore();
+  const pollIntervalRef = useRef<number | null>(null);
+
+  const clearPollInterval = () => {
+    if (pollIntervalRef.current !== null) {
+      window.clearInterval(pollIntervalRef.current);
+      pollIntervalRef.current = null;
+    }
+  };
+
+  useEffect(() => {
+    return () => clearPollInterval();
+  }, []);
 
   const handleScan = async () => {
+    if (!sourceFile && !sourceUrl) {
+      showToast('Select a source video in Studio or Library first', 'warning');
+      return;
+    }
+    clearPollInterval();
     setIsScanning(true);
     setScanProgress(5);
     setScanStage('Starting viral moment scan...');
@@ -53,33 +70,34 @@ export const ViralMomentsView: React.FC<ViralMomentsViewProps> = ({
         force_refresh: forceRefresh,
       });
 
-      const pollInterval = window.setInterval(async () => {
+      pollIntervalRef.current = window.setInterval(async () => {
         try {
           const status = await apiClient.getViralScanStatus(job_id);
           setScanProgress(status.progress ?? 0);
           setScanStage(status.message || 'Analyzing...');
 
           if (status.status === 'completed' && status.result) {
-            window.clearInterval(pollInterval);
+            clearPollInterval();
             const detected = status.result.moments || [];
             setMoments(detected);
             setIsScanning(false);
             setScanProgress(100);
             showToast(`Detected ${detected.length} viral moments!`, 'success');
           } else if (status.status === 'failed') {
-            window.clearInterval(pollInterval);
+            clearPollInterval();
             setIsScanning(false);
             setScanProgress(0);
             showToast(status.error || status.message || 'Viral moment detection failed', 'error');
           }
         } catch (pollErr: any) {
-          window.clearInterval(pollInterval);
+          clearPollInterval();
           setIsScanning(false);
           setScanProgress(0);
           showToast(pollErr.response?.data?.detail || 'Lost connection to viral scan job', 'error');
         }
       }, 800);
     } catch (err: any) {
+      clearPollInterval();
       setIsScanning(false);
       setScanProgress(0);
       showToast(err.response?.data?.detail || 'Viral moment detection failed', 'error');
@@ -192,9 +210,9 @@ export const ViralMomentsView: React.FC<ViralMomentsViewProps> = ({
 
         <button
           type="button"
-          className="px-6 py-3 rounded-2xl bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-500 hover:to-indigo-500 text-white text-xs font-bold shadow-lg shadow-purple-500/25 transition-all cursor-pointer flex items-center gap-2 shrink-0 self-end md:self-center"
+          className="px-6 py-3 rounded-2xl bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-500 hover:to-indigo-500 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-bold shadow-lg shadow-purple-500/25 transition-all cursor-pointer flex items-center gap-2 shrink-0 self-end md:self-center"
           onClick={handleScan}
-          disabled={isScanning}
+          disabled={isScanning || (!sourceFile && !sourceUrl)}
         >
           {isScanning ? (
             <>
@@ -210,8 +228,23 @@ export const ViralMomentsView: React.FC<ViralMomentsViewProps> = ({
         </button>
       </div>
 
+      {isScanning && (
+        <div className="px-4 py-3 rounded-2xl bg-purple-950/30 border border-purple-500/30 space-y-2">
+          <div className="flex items-center justify-between text-xs">
+            <span className="text-purple-200 font-medium">{scanStage || 'Analyzing video...'}</span>
+            <span className="text-purple-300 font-bold">{Math.round(scanProgress)}%</span>
+          </div>
+          <div className="h-1.5 w-full rounded-full bg-slate-800 overflow-hidden">
+            <div
+              className="h-full bg-gradient-to-r from-purple-500 to-indigo-500 transition-all duration-300"
+              style={{ width: `${Math.min(100, Math.max(0, scanProgress))}%` }}
+            />
+          </div>
+        </div>
+      )}
+
       {/* Slicing Customization Options */}
-      <div className="flex flex-wrap items-center gap-6 px-4 py-3 rounded-2xl bg-slate-900/60 border border-white/10 text-xs text-slate-300">
+      <div className="flex flex-wrap items-center gap-4 px-4 py-3 rounded-2xl bg-slate-900/60 border border-white/10 text-xs text-slate-300">
         <label className="flex items-center gap-2.5 cursor-pointer select-none">
           <input
             type="checkbox"
@@ -220,6 +253,56 @@ export const ViralMomentsView: React.FC<ViralMomentsViewProps> = ({
             className="w-4 h-4 rounded accent-purple-600 cursor-pointer"
           />
           <span className="font-semibold text-white">Prepend 1-5s Climax Teaser Hook</span>
+        </label>
+
+        <span className="text-white/20">•</span>
+
+        <label className="flex items-center gap-2 cursor-pointer select-none">
+          <input
+            type="checkbox"
+            checked={forceRefresh}
+            onChange={(e) => setForceRefresh(e.target.checked)}
+            className="w-4 h-4 rounded accent-purple-600 cursor-pointer"
+          />
+          <span>Re-scan fresh</span>
+        </label>
+
+        <span className="text-white/20">•</span>
+
+        <label className="flex items-center gap-1.5">
+          <span>Max clips</span>
+          <input
+            type="number"
+            min={1}
+            max={15}
+            value={maxClips}
+            onChange={(e) => setMaxClips(Math.min(15, Math.max(1, Number(e.target.value) || 1)))}
+            className="w-14 px-2 py-1 rounded-lg bg-slate-800 border border-white/10 text-white text-center"
+          />
+        </label>
+
+        <label className="flex items-center gap-1.5">
+          <span>Min (s)</span>
+          <input
+            type="number"
+            min={15}
+            max={90}
+            value={minDuration}
+            onChange={(e) => setMinDuration(Math.min(90, Math.max(15, Number(e.target.value) || 15)))}
+            className="w-14 px-2 py-1 rounded-lg bg-slate-800 border border-white/10 text-white text-center"
+          />
+        </label>
+
+        <label className="flex items-center gap-1.5">
+          <span>Max (s)</span>
+          <input
+            type="number"
+            min={30}
+            max={180}
+            value={maxDuration}
+            onChange={(e) => setMaxDuration(Math.min(180, Math.max(30, Number(e.target.value) || 30)))}
+            className="w-14 px-2 py-1 rounded-lg bg-slate-800 border border-white/10 text-white text-center"
+          />
         </label>
 
         <span className="text-white/20">•</span>

@@ -521,6 +521,22 @@ def get_subtitles_for_clip(clip_name: str):
 
     styles = _normalize_subtitle_styles(subtitles.get("styles") or subtitles.get("style"))
 
+    is_burned = bool(subtitles.get("has_subtitles")) or bool(
+        clip_file and "_subtitled" in clip_file.stem
+    )
+    if not is_burned and clip_file:
+        meta_path = clip_file.with_name(f"{clip_file.name}.meta.json")
+        if not meta_path.exists():
+            meta_path = clip_file.with_name(f"{clip_file.stem}.meta.json")
+        if meta_path.exists():
+            try:
+                with open(meta_path, "r", encoding="utf-8") as mf:
+                    meta_obj = json.load(mf)
+                    is_burned = bool(meta_obj.get("subtitles_burned"))
+            except Exception:
+                pass
+
+    subtitles["has_subtitles"] = is_burned
     subtitles["style"] = styles
     subtitles["styles"] = styles
     return subtitles
@@ -1272,8 +1288,10 @@ def _process_group_subtitle_job(
                         refresh_clip_thumbnail(clip_file)
                         update_clip_metadata_caption(clip_file, full_caption, merged_styles, burned=True)
                     else:
-                        refresh_clip_thumbnail(temp_output)
-                        update_clip_metadata_caption(temp_output, full_caption, merged_styles, burned=True)
+                        final_out = clip_file.with_name(f"{clip_file.stem}_subtitled.mp4")
+                        safe_replace_file(temp_output, final_out)
+                        refresh_clip_thumbnail(final_out)
+                        update_clip_metadata_caption(final_out, full_caption, merged_styles, burned=True)
                 except Exception:
                     if temp_output.exists():
                         temp_output.unlink(missing_ok=True)
@@ -1397,6 +1415,20 @@ def _process_group_subtitle_job(
             last_stage="translating",
             message="Paused during subtitle preparation",
             stage_msg="Paused during subtitle preparation",
+        )
+    except Exception as exc:
+        logger.exception("Group subtitle job %s failed: %s", job_id, exc)
+        _update_subtitle_job(
+            job_id,
+            force_disk=True,
+            _force_transition=True,
+            status="failed",
+            stage="burning",
+            last_stage="burning",
+            failed_stage="burning",
+            error=str(exc),
+            message=f"Group subtitle job failed: {exc}",
+            stage_msg=f"Group subtitle job failed: {exc}",
         )
     finally:
         _subtitle_cancel_events.pop(job_id, None)

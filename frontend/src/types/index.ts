@@ -14,6 +14,7 @@ export interface VideoMetadata {
   duration: number;
   duration_string?: string;
   views?: number;
+  view_count?: number;
   cached?: boolean;
   source_file?: string;
 }
@@ -287,7 +288,9 @@ export interface ViralMoment {
   end_time: number;
   duration: number;
   teaser_hook?: {
-    quote: string;
+    quote?: string;
+    text?: string;
+    badge_text?: string;
     start_time: number;
     end_time: number;
   };

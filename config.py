@@ -7,7 +7,10 @@ Import `get_settings()` anywhere in the project to access settings.
 
 from __future__ import annotations
 
+import os
 from functools import lru_cache
+from pathlib import Path
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -60,7 +63,11 @@ class Settings(BaseSettings):
     # ------------------------------------------------------------------ #
     # File paths                                                            #
     # ------------------------------------------------------------------ #
-    clips_directory: str = "data/clips"
+    clips_directory: str = Field(
+        default_factory=lambda: str(
+            (Path(os.getenv("DATA_DIR", "data")) / "clips").resolve()
+        )
+    )
 
     # ------------------------------------------------------------------ #
     # Groq Cloud Whisper API                                               #

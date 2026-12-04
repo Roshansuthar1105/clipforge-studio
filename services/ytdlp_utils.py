@@ -15,6 +15,7 @@ import hashlib
 import shutil
 import logging
 import tempfile
+import threading
 import datetime
 import http.cookiejar
 from contextlib import contextmanager
@@ -34,6 +35,7 @@ BASE_DIR = Path(os.getenv("DATA_DIR", str(APP_DIR / "data"))).resolve()
 DEFAULT_COOKIES_FILE = BASE_DIR / "cookies.txt"
 USER_COOKIES_DIR = BASE_DIR / "user_cookies"
 KEY_FILE_PATH = BASE_DIR / ".cookie_key"
+_cookies_init_lock = threading.Lock()
 
 AUTH_COOKIE_KEYS = (
     "LOGIN_INFO",
@@ -259,6 +261,7 @@ def parse_and_validate_cookies(text: str) -> Dict[str, Any]:
         "cookie_count": len(cookies_list),
         "youtube_cookie_count": len(yt_cookies),
         "has_youtube_auth": has_youtube_auth,
+        "has_login_info": "LOGIN_INFO" in present_names,
         "auth_cookie_names": auth_cookie_names,
         "earliest_expiry": earliest_expiry,
         "expired_auth_cookies": expired_auth_cookies,
@@ -451,12 +454,21 @@ def init_cookies_from_env() -> Optional[Path]:
 
         if raw_cookies:
             cleaned = ensure_netscape_cookie_format(raw_cookies)
-            DEFAULT_COOKIES_FILE.parent.mkdir(parents=True, exist_ok=True)
-            DEFAULT_COOKIES_FILE.write_text(cleaned, encoding="utf-8")
-            try:
-                os.chmod(DEFAULT_COOKIES_FILE, 0o600)
-            except Exception:
-                pass
+            with _cookies_init_lock:
+                DEFAULT_COOKIES_FILE.parent.mkdir(parents=True, exist_ok=True)
+                if DEFAULT_COOKIES_FILE.exists():
+                    try:
+                        if DEFAULT_COOKIES_FILE.read_text(encoding="utf-8") == cleaned:
+                            return DEFAULT_COOKIES_FILE
+                    except Exception:
+                        pass
+                tmp_path = DEFAULT_COOKIES_FILE.with_name(f".{DEFAULT_COOKIES_FILE.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+                tmp_path.write_text(cleaned, encoding="utf-8")
+                try:
+                    os.chmod(tmp_path, 0o600)
+                except Exception:
+                    pass
+                tmp_path.replace(DEFAULT_COOKIES_FILE)
             logger.info("Initialized fallback YouTube cookies from environment variable")
             return DEFAULT_COOKIES_FILE
     except Exception as exc:
@@ -664,16 +676,111 @@ def save_cookies_text(text: str) -> Path:
 # yt-dlp Options Builder & Ephemeral Cookie Context                  #
 # ------------------------------------------------------------------ #
 
-def get_youtube_client_chains() -> list[Optional[list[str]]]:
-    """Return ordered yt-dlp YouTube player_client fallback chains (None = yt-dlp default)."""
+def get_youtube_client_chains(has_cookies: Optional[bool] = None) -> list[Optional[list[str]]]:
+    """
+    Return ordered yt-dlp YouTube player_client fallback chains (None = yt-dlp default).
+    Avoids clients known to return 403s (e.g. android_vr 1.65.10) or non-cookie clients when authenticated.
+    """
+    if has_cookies is True:
+        return [
+            None,
+            ["tv", "web_safari", "web"],
+            ["tv_downgraded", "mweb"],
+        ]
+    if has_cookies is False:
+        return [
+            None,
+            ["tv", "web_safari"],
+            ["tv_downgraded", "mweb"],
+            ["android", "ios"],
+        ]
     return [
         None,
-        ["android_vr"],
-        ["visionos"],
-        ["web", "mweb"],
+        ["tv", "web_safari", "web"],
+        ["tv_downgraded", "mweb"],
         ["android", "ios"],
-        ["tv", "mweb"],
     ]
+
+
+def has_configured_cookies(user_id: Optional[str] = None) -> bool:
+    """Return True if personal cookies for user_id or server fallback cookies/browser are configured."""
+    if get_decrypted_user_cookies(user_id):
+        return True
+    if os.getenv("COOKIES_FROM_BROWSER", "").strip():
+        return True
+    return find_cookies_file() is not None
+
+
+def get_youtube_attempt_plan(
+    user_id: Optional[str] = None,
+) -> list[tuple[Optional[str], bool, list[Optional[list[str]]]]]:
+    """
+    Build ordered (attempt_user_id, allow_env_fallback, client_chains) attempts.
+    Tries cookie-authenticated clients first when cookies exist, then falls back to cookieless once.
+    When no cookies exist, avoids duplicating the identical cookieless loop twice.
+    """
+    if has_configured_cookies(user_id):
+        return [
+            (user_id, True, get_youtube_client_chains(has_cookies=True)),
+            (None, False, get_youtube_client_chains(has_cookies=False)),
+        ]
+    return [
+        (user_id, True, get_youtube_client_chains(has_cookies=False)),
+    ]
+
+
+def unwrap_ytdlp_info(info: Any) -> Optional[Dict[str, Any]]:
+    """Unwrap playlist/wrapper dicts returned by yt-dlp extract_info into a single video dict."""
+    if not isinstance(info, dict):
+        return None
+    entries = info.get("entries")
+    if isinstance(entries, list):
+        for entry in entries:
+            if isinstance(entry, dict) and (entry.get("title") or entry.get("id")):
+                return entry
+        return None
+    return info
+
+
+def pick_most_relevant_ytdlp_error(
+    errors: List[Exception],
+    default_msg: str = "Unknown yt-dlp failure",
+) -> Exception | str:
+    """Select the most actionable error from multiple yt-dlp client/auth fallback attempts."""
+    if not errors:
+        return default_msg
+
+    def _priority(err: Exception) -> int:
+        msg = str(err).lower()
+        if "no player clients have been requested" in msg:
+            return 0
+        if "bot" in msg or "sign in" in msg or "cookies" in msg:
+            return 4
+        if "private" in msg or "unavailable" in msg or "age" in msg or "blocked" in msg:
+            return 3
+        if "403" in msg or "format" in msg:
+            return 2
+        return 1
+
+    return max(errors, key=_priority)
+
+
+def _write_ephemeral_cookie_file(content: str) -> Path:
+    """Write cookie text to a 0600 temporary file so yt-dlp never mutates or fails on read-only cookie files."""
+    with tempfile.NamedTemporaryFile(
+        mode="w",
+        encoding="utf-8",
+        suffix=".txt",
+        prefix="cf_yt_",
+        delete=False,
+    ) as tmp:
+        tmp.write(content)
+        tmp_path = Path(tmp.name)
+    try:
+        os.chmod(tmp_path, 0o600)
+    except Exception:
+        pass
+    return tmp_path
 
 
 def _build_yt_dlp_opts(
@@ -690,11 +797,6 @@ def _build_yt_dlp_opts(
         "fragment_retries": 3,
         "subtitleslangs": ["hi-Latn", "hi", "hi-.*"],
         "http_headers": {
-            "User-Agent": (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/125.0.0.0 Safari/537.36"
-            ),
             "Accept-Language": "hi-IN,hi;q=0.9,en;q=0.1",
         },
     }
@@ -734,8 +836,8 @@ def yt_dlp_options_context(
 ) -> Iterator[dict]:
     """
     Context manager that builds yt-dlp options scoped to `user_id`.
-    When the user has personal encrypted cookies, decrypts them to an ephemeral 0600 temp file
-    and guarantees deletion on exit.
+    Copies any resolved cookies (user DB or server fallback) to an ephemeral 0600 temp file
+    so yt-dlp never overwrites shared/read-only cookie files, and guarantees deletion on exit.
     """
     tmp_cookie_path: Optional[Path] = None
     browser_env = os.getenv("COOKIES_FROM_BROWSER", "").strip()
@@ -743,23 +845,21 @@ def yt_dlp_options_context(
     try:
         decrypted_user_cookies = get_decrypted_user_cookies(user_id)
         if decrypted_user_cookies:
-            with tempfile.NamedTemporaryFile(
-                mode="w",
-                encoding="utf-8",
-                suffix=".txt",
-                prefix="cf_yt_",
-                delete=False,
-            ) as tmp:
-                tmp.write(decrypted_user_cookies)
-                tmp_cookie_path = Path(tmp.name)
-            try:
-                os.chmod(tmp_cookie_path, 0o600)
-            except Exception:
-                pass
+            tmp_cookie_path = _write_ephemeral_cookie_file(decrypted_user_cookies)
             yield _build_yt_dlp_opts(tmp_cookie_path, "", extra_opts, player_clients)
             return
 
         fallback_path = find_cookies_file() if allow_env_fallback else None
+        if fallback_path and fallback_path.exists():
+            try:
+                raw_fallback = fallback_path.read_text(encoding="utf-8", errors="ignore")
+                if raw_fallback.strip():
+                    tmp_cookie_path = _write_ephemeral_cookie_file(raw_fallback)
+                    yield _build_yt_dlp_opts(tmp_cookie_path, "", extra_opts, player_clients)
+                    return
+            except OSError as exc:
+                logger.warning("Could not copy fallback cookie file %s: %s", fallback_path, exc)
+
         yield _build_yt_dlp_opts(fallback_path, browser_env if allow_env_fallback else "", extra_opts, player_clients)
     finally:
         if tmp_cookie_path and tmp_cookie_path.exists():
@@ -810,24 +910,31 @@ def verify_user_cookies_live(
         raise ValueError("Please provide a valid YouTube URL for live cookie verification.")
 
     tested_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
-    last_error: Optional[Exception] = None
+    errors: List[Exception] = []
     info: Optional[Dict[str, Any]] = None
 
-    for clients in (["web", "mweb"], ["mweb"], ["web"]):
+    for clients in get_youtube_client_chains(has_cookies=True):
         try:
             with yt_dlp_options_context(
-                extra_opts={"skip_download": True},
+                extra_opts={
+                    "skip_download": True,
+                    "ignore_no_formats_error": True,
+                    "noplaylist": True,
+                    "socket_timeout": 15,
+                    "retries": 1,
+                    "extractor_retries": 1,
+                },
                 player_clients=clients,
                 user_id=user_id,
                 allow_env_fallback=False,
             ) as opts:
                 with yt_dlp.YoutubeDL(opts) as ydl:
-                    extracted = ydl.extract_info(target_url, download=False)
+                    extracted = unwrap_ytdlp_info(ydl.extract_info(target_url, download=False))
                     if extracted and extracted.get("title"):
                         info = extracted
                         break
         except Exception as exc:
-            last_error = exc
+            errors.append(exc)
             continue
 
     if info:
@@ -842,7 +949,7 @@ def verify_user_cookies_live(
             "status": get_user_cookies_status(user_id),
         }
 
-    err_text = clean_ytdlp_error(last_error or "Verification failed")
+    err_text = clean_ytdlp_error(pick_most_relevant_ytdlp_error(errors, "Verification failed"))
     short_err = err_text.splitlines()[0][:240]
     _update_user_cookie_test_record(user_id, ok=False, message=short_err, tested_at=tested_at)
     return {

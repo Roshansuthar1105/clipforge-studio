@@ -1,4 +1,4 @@
-import React, { useEffect } from 'react';
+import React, { useEffect, useRef } from 'react';
 import {
   Link2,
   Sparkles,
@@ -76,12 +76,17 @@ export const StudioView: React.FC = () => {
   }, [loadDownloadedVideos, loadSavedViralScans]);
 
   const { startJobPolling } = useJobsStore();
+  const lastAutoFetchedRef = useRef<string>('');
 
   const hasSource = Boolean(url.trim() || sourceFile);
 
   const handleUrlSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (url.trim()) fetchPreview(url);
+    const target = (url || sourceFile || '').trim();
+    if (target) {
+      lastAutoFetchedRef.current = target;
+      fetchPreview(target);
+    }
   };
 
   const handleStartRender = async (isPreview = false) => {
@@ -138,16 +143,26 @@ export const StudioView: React.FC = () => {
                 className="h-11 rounded-2xl pl-10 pr-10 text-sm"
                 placeholder="https://www.youtube.com/watch?v=... or /media/downloads/..."
                 value={url || sourceFile || ''}
-                onChange={(e) => setUrl(e.target.value)}
+                onChange={(e) => {
+                  if (!e.target.value.trim()) lastAutoFetchedRef.current = '';
+                  setUrl(e.target.value);
+                }}
                 onBlur={() => {
-                  if ((url || sourceFile) && !metadata) fetchPreview(url || sourceFile || '');
+                  const candidate = (url || sourceFile || '').trim();
+                  if (candidate && !metadata && !isLoadingPreview && lastAutoFetchedRef.current !== candidate) {
+                    lastAutoFetchedRef.current = candidate;
+                    fetchPreview(candidate);
+                  }
                 }}
               />
               {(url || sourceFile) && (
                 <button
                   type="button"
                   className="absolute right-3.5 top-1/2 -translate-y-1/2 cursor-pointer text-muted-foreground transition-colors hover:text-foreground"
-                  onClick={clearUrl}
+                  onClick={() => {
+                    lastAutoFetchedRef.current = '';
+                    clearUrl();
+                  }}
                   title="Clear"
                 >
                   <X className="size-4" />
@@ -239,10 +254,10 @@ export const StudioView: React.FC = () => {
                   <span className="font-semibold text-blue-400">{metadata.channel}</span>
                   <span>•</span>
                   <span>Duration: {formatSeconds(metadata.duration)}</span>
-                  {metadata.views && (
+                  {(metadata.view_count ?? metadata.views) != null && (
                     <>
                       <span>•</span>
-                      <span>{metadata.views.toLocaleString()} views</span>
+                      <span>{(metadata.view_count ?? metadata.views)!.toLocaleString()} views</span>
                     </>
                   )}
                 </div>
@@ -561,8 +576,9 @@ export const StudioView: React.FC = () => {
                   type="number"
                   min={1}
                   max={15}
-                  value={viralMaxClips}
-                  onChange={(e) => setViralSetting('viralMaxClips', Math.min(15, Math.max(1, Number(e.target.value) || 1)))}
+                  value={viralMaxClips || ''}
+                  onChange={(e) => setViralSetting('viralMaxClips', Math.max(0, parseInt(e.target.value, 10) || 0))}
+                  onBlur={() => setViralSetting('viralMaxClips', Math.min(15, Math.max(1, viralMaxClips || 5)))}
                   className="w-14 rounded-lg border border-border bg-slate-900 px-2 py-1 text-center font-mono text-xs text-foreground"
                 />
               </label>
@@ -572,8 +588,9 @@ export const StudioView: React.FC = () => {
                   type="number"
                   min={15}
                   max={90}
-                  value={viralMinDuration}
-                  onChange={(e) => setViralSetting('viralMinDuration', Math.min(90, Math.max(15, Number(e.target.value) || 25)))}
+                  value={viralMinDuration || ''}
+                  onChange={(e) => setViralSetting('viralMinDuration', Math.max(0, parseInt(e.target.value, 10) || 0))}
+                  onBlur={() => setViralSetting('viralMinDuration', Math.min(90, Math.max(15, viralMinDuration || 30)))}
                   className="w-14 rounded-lg border border-border bg-slate-900 px-2 py-1 text-center font-mono text-xs text-foreground"
                 />
                 <span className="text-muted-foreground">-</span>
@@ -581,8 +598,9 @@ export const StudioView: React.FC = () => {
                   type="number"
                   min={30}
                   max={180}
-                  value={viralMaxDuration}
-                  onChange={(e) => setViralSetting('viralMaxDuration', Math.min(180, Math.max(30, Number(e.target.value) || 75)))}
+                  value={viralMaxDuration || ''}
+                  onChange={(e) => setViralSetting('viralMaxDuration', Math.max(0, parseInt(e.target.value, 10) || 0))}
+                  onBlur={() => setViralSetting('viralMaxDuration', Math.min(180, Math.max(30, viralMaxDuration || 65)))}
                   className="w-14 rounded-lg border border-border bg-slate-900 px-2 py-1 text-center font-mono text-xs text-foreground"
                 />
               </label>

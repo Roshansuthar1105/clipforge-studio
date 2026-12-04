@@ -285,7 +285,9 @@ def detect_viral_moments_with_ai(
 def fallback_heuristic_viral_detection(
     transcript_data: Dict[str, Any],
     max_moments: int = 5,
-    target_duration: float = 45.0
+    target_duration: float = 45.0,
+    min_duration: Optional[float] = None,
+    max_duration: Optional[float] = None,
 ) -> List[Dict[str, Any]]:
     """
     100% offline rule-based viral moment scorer.
@@ -304,8 +306,10 @@ def fallback_heuristic_viral_detection(
 
     candidates = []
     total_segs = len(segments)
+    min_dur = max(10.0, float(min_duration)) if min_duration is not None else 30.0
+    max_dur = max(min_dur + 5.0, float(max_duration)) if max_duration is not None else max(65.0, target_duration + 20.0)
 
-    # Sliding window across segments to find 35s - 55s windows
+    # Sliding window across segments within [min_dur, max_dur]
     for i in range(total_segs):
         seg_start = float(segments[i].get("start", 0.0))
         seg_text_list = []
@@ -317,7 +321,9 @@ def fallback_heuristic_viral_detection(
             seg_end = float(segments[j].get("end", seg_start))
             dur = seg_end - seg_start
 
-            if dur >= 30.0:
+            if dur > max_dur:
+                break
+            if dur >= min_dur:
                 full_text = " ".join(seg_text_list)
                 lower_text = full_text.lower()
 
@@ -550,191 +556,9 @@ def generate_clip_title_with_ai(context_text: str, fallback_title: str = "") -> 
     if not context:
         return _fallback()
 
-
-def generate_publish_caption_with_ai(
-    title: str,
-    platform: str = "youtube",
-    context: str = "",
-) -> Dict[str, Any]:
-    """
-    Generate a platform-specific hook, description, and 5-10 relevant hashtags
-    for YouTube Shorts or Instagram Reels using Groq LLM.
-    """
-    plat = (platform or "youtube").strip().lower()
-    is_ig = plat in ("instagram", "ig", "reels")
-    base_title = (title or "").strip() or "Must Watch Clip"
-    default_tags = (
-        ["#reels", "#instagramreels", "#viral", "#trending", "#explore", "#fyp"]
-        if is_ig
-        else ["#shorts", "#youtubeshorts", "#viral", "#trending", "#fyp", "#mustwatch"]
-    )
-    fallback_hook = f"Wait until you see this: {base_title}"
-    fallback_desc = f"{base_title} — watch till the end and share your thoughts!"
-    fallback_formatted = f"{fallback_hook}\n\n{fallback_desc}\n\n{' '.join(default_tags)}"
-
-    api_key = get_groq_api_key()
-    if not api_key:
-        return {
-            "hook": fallback_hook,
-            "description": fallback_desc,
-            "hashtags": default_tags,
-            "formatted_caption": fallback_formatted,
-        }
-
-    try:
-        client = get_groq_client(timeout=25.0, max_retries=1)
-        platform_label = "Instagram Reels" if is_ig else "YouTube Shorts"
-        prompt = (
-            f"You are a social media growth expert for {platform_label}. "
-            "Given the video title and optional context, return a JSON object with:\n"
-            '- "hook": 1 short attention-grabbing opening line (max 15 words)\n'
-            '- "description": engaging 1-2 sentence caption tailored for '
-            f"{platform_label}\n"
-            '- "hashtags": array of 6 to 10 relevant hashtags (each starting with #)\n\n'
-            f"Title: {base_title}\n"
-            f"Context: {(context or '')[:1000]}\n"
-            "Return ONLY valid JSON."
-        )
-        for model_name in ("llama-3.3-70b-versatile", "openai/gpt-oss-20b"):
-            try:
-                resp = client.chat.completions.create(
-                    model=model_name,
-                    messages=[{"role": "user", "content": prompt}],
-                    temperature=0.6,
-                    max_tokens=300,
-                    response_format={"type": "json_object"},
-                )
-                raw = (resp.choices[0].message.content or "").strip()
-                data = json.loads(raw)
-                hook = str(data.get("hook") or fallback_hook).strip()
-                desc = str(data.get("description") or fallback_desc).strip()
-                raw_tags = data.get("hashtags") or default_tags
-                tags = []
-                for t in raw_tags:
-                    s = str(t).strip()
-                    if not s:
-                        continue
-                    if not s.startswith("#"):
-                        s = f"#{s}"
-                    tags.append(s)
-                if len(tags) < 5:
-                    for dt in default_tags:
-                        if dt not in tags:
-                            tags.append(dt)
-                tags = tags[:10]
-                formatted = f"{hook}\n\n{desc}\n\n{' '.join(tags)}"
-                return {
-                    "hook": hook,
-                    "description": desc,
-                    "hashtags": tags,
-                    "formatted_caption": formatted,
-                }
-            except Exception as exc:
-                logger.warning("AI caption generation failed with %s: %s", model_name, exc)
-    except Exception as exc:
-        logger.warning("AI caption generation fallback: %s", exc)
-
-    return {
-        "hook": fallback_hook,
-        "description": fallback_desc,
-        "hashtags": default_tags,
-        "formatted_caption": fallback_formatted,
-    }
-
     api_key = get_groq_api_key()
     if not api_key:
         return _fallback()
-
-
-def generate_publish_caption_with_ai(
-    title: str,
-    platform: str = "youtube",
-    context: str = "",
-) -> Dict[str, Any]:
-    """
-    Generate a platform-specific hook, description, and 5-10 relevant hashtags
-    for YouTube Shorts or Instagram Reels using Groq LLM.
-    """
-    plat = (platform or "youtube").strip().lower()
-    is_ig = plat in ("instagram", "ig", "reels")
-    base_title = (title or "").strip() or "Must Watch Clip"
-    default_tags = (
-        ["#reels", "#instagramreels", "#viral", "#trending", "#explore", "#fyp"]
-        if is_ig
-        else ["#shorts", "#youtubeshorts", "#viral", "#trending", "#fyp", "#mustwatch"]
-    )
-    fallback_hook = f"Wait until you see this: {base_title}"
-    fallback_desc = f"{base_title} — watch till the end and share your thoughts!"
-    fallback_formatted = f"{fallback_hook}\n\n{fallback_desc}\n\n{' '.join(default_tags)}"
-
-    api_key = get_groq_api_key()
-    if not api_key:
-        return {
-            "hook": fallback_hook,
-            "description": fallback_desc,
-            "hashtags": default_tags,
-            "formatted_caption": fallback_formatted,
-        }
-
-    try:
-        client = get_groq_client(timeout=25.0, max_retries=1)
-        platform_label = "Instagram Reels" if is_ig else "YouTube Shorts"
-        prompt = (
-            f"You are a social media growth expert for {platform_label}. "
-            "Given the video title and optional context, return a JSON object with:\n"
-            '- "hook": 1 short attention-grabbing opening line (max 15 words)\n'
-            '- "description": engaging 1-2 sentence caption tailored for '
-            f"{platform_label}\n"
-            '- "hashtags": array of 6 to 10 relevant hashtags (each starting with #)\n\n'
-            f"Title: {base_title}\n"
-            f"Context: {(context or '')[:1000]}\n"
-            "Return ONLY valid JSON."
-        )
-        for model_name in ("llama-3.3-70b-versatile", "openai/gpt-oss-20b"):
-            try:
-                resp = client.chat.completions.create(
-                    model=model_name,
-                    messages=[{"role": "user", "content": prompt}],
-                    temperature=0.6,
-                    max_tokens=300,
-                    response_format={"type": "json_object"},
-                )
-                raw = (resp.choices[0].message.content or "").strip()
-                data = json.loads(raw)
-                hook = str(data.get("hook") or fallback_hook).strip()
-                desc = str(data.get("description") or fallback_desc).strip()
-                raw_tags = data.get("hashtags") or default_tags
-                tags = []
-                for t in raw_tags:
-                    s = str(t).strip()
-                    if not s:
-                        continue
-                    if not s.startswith("#"):
-                        s = f"#{s}"
-                    tags.append(s)
-                if len(tags) < 5:
-                    for dt in default_tags:
-                        if dt not in tags:
-                            tags.append(dt)
-                tags = tags[:10]
-                formatted = f"{hook}\n\n{desc}\n\n{' '.join(tags)}"
-                return {
-                    "hook": hook,
-                    "description": desc,
-                    "hashtags": tags,
-                    "formatted_caption": formatted,
-                }
-            except Exception as exc:
-                logger.warning("AI caption generation failed with %s: %s", model_name, exc)
-    except Exception as exc:
-        logger.warning("AI caption generation fallback: %s", exc)
-
-    return {
-        "hook": fallback_hook,
-        "description": fallback_desc,
-        "hashtags": default_tags,
-        "formatted_caption": fallback_formatted,
-    }
 
     try:
         client = get_groq_client(timeout=20.0, max_retries=1)

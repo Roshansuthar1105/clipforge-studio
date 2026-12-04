@@ -244,8 +244,8 @@ def resolve_clip_file(clip_path_str: str) -> Path:
     """Find the clip file safely on disk given a relative path, media URL, or filename."""
     unquoted = urllib.parse.unquote(clip_path_str)
     project_root = Path(__file__).resolve().parent.parent
-    clips_dir = (project_root / "data" / "clips").resolve()
-    data_dir = (project_root / "data").resolve()
+    data_dir = Path(os.getenv("DATA_DIR", str(project_root / "data"))).resolve()
+    clips_dir = (data_dir / "clips").resolve()
 
     clean_sub = unquoted.replace("\\", "/").strip("/")
     for prefix in ("media/clips/", "clips/"):

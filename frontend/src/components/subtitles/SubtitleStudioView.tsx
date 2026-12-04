@@ -106,7 +106,8 @@ export const SubtitleStudioView: React.FC<SubtitleStudioViewProps> = ({ onBack }
 
   // Auto-load subtitles if clipName exists but cues are empty (e.g. on direct route / refresh)
   useEffect(() => {
-    if (clipName && cues.length === 0) {
+    const initialState = useSubtitleStore.getState();
+    if (clipName && initialState.cues.length === 0) {
       apiClient
         .getClipSubtitles(clipName)
         .then((data) => {
@@ -115,6 +116,7 @@ export const SubtitleStudioView: React.FC<SubtitleStudioViewProps> = ({ onBack }
             const curState = useSubtitleStore.getState();
             useSubtitleStore.setState({
               cues: data.cues,
+              caption: data.caption || curState.caption,
               style: normalizeSubtitleStyle(rawStyles, curState.style),
               overlay:
                 data.overlays && data.overlays.length > 0
@@ -126,7 +128,7 @@ export const SubtitleStudioView: React.FC<SubtitleStudioViewProps> = ({ onBack }
         })
         .catch(() => {});
     }
-  }, [clipName, cues.length]);
+  }, [clipName]);
 
   const handleTimeUpdate = () => {
     if (videoRef.current) {
@@ -324,6 +326,7 @@ export const SubtitleStudioView: React.FC<SubtitleStudioViewProps> = ({ onBack }
               src={clipUrl}
               playsInline
               preload="metadata"
+              onLoadedMetadata={handleTimeUpdate}
               onTimeUpdate={handleTimeUpdate}
               onPlay={() => setIsPlaying(true)}
               onPause={() => setIsPlaying(false)}
@@ -447,19 +450,28 @@ export const SubtitleStudioView: React.FC<SubtitleStudioViewProps> = ({ onBack }
               </div>
             )}
 
-            {/* Play / Pause Centered Trigger */}
-            <div
-              className="absolute inset-0 flex items-center justify-center bg-black/20 hover:bg-black/40 transition-colors cursor-pointer"
-              onClick={(e) => {
-                e.stopPropagation();
-                togglePlay();
-              }}
-            >
-              {!isPlaying && (
-                <div className="w-14 h-14 rounded-full bg-white/20 backdrop-blur-md flex items-center justify-center text-white shadow-xl hover:scale-110 transition-transform">
+            {/* Play / Pause Centered Trigger (clicks elsewhere pass through to reposition overlays) */}
+            <div className="group/play absolute inset-0 flex items-center justify-center pointer-events-none">
+              <button
+                type="button"
+                aria-label={isPlaying ? 'Pause video' : 'Play video'}
+                className={`pointer-events-auto w-14 h-14 rounded-full bg-white/20 hover:bg-white/30 backdrop-blur-md flex items-center justify-center text-white shadow-xl hover:scale-110 transition-all cursor-pointer ${
+                  isPlaying ? 'opacity-0 group-hover/play:opacity-100' : 'opacity-100'
+                }`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  togglePlay();
+                }}
+              >
+                {!isPlaying ? (
                   <Play className="w-7 h-7 fill-current ml-0.5" />
-                </div>
-              )}
+                ) : (
+                  <span className="flex gap-1.5">
+                    <span className="w-1.5 h-5 rounded-sm bg-white" />
+                    <span className="w-1.5 h-5 rounded-sm bg-white" />
+                  </span>
+                )}
+              </button>
             </div>
           </div>
 

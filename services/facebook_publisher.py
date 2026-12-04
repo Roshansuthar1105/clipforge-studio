@@ -368,11 +368,13 @@ async def _fb_video_transfer(
     settings = get_settings()
     url = f"{settings.graph_url}/{page_id}/videos"
     total_bytes = video_path.stat().st_size
+    if total_bytes <= 0:
+        raise FacebookPublishError("Video file is empty (0 bytes)")
 
     logger.info("[FB Video] Phase 2 – Beginning chunk transfer")
 
     with video_path.open("rb") as fh:
-        while start_offset != end_offset:
+        while start_offset < end_offset:
             chunk_size = end_offset - start_offset
             fh.seek(start_offset)
             chunk_data = fh.read(chunk_size)
@@ -405,6 +407,11 @@ async def _fb_video_transfer(
                 start_offset, end_offset, new_start, new_end,
                 100 * min(new_start, total_bytes) / total_bytes,
             )
+
+            if new_start == new_end:
+                break
+            if new_start <= start_offset and new_end == end_offset:
+                raise FacebookPublishError("Facebook video transfer stalled (upload offsets did not advance)")
 
             start_offset = new_start
             end_offset = new_end

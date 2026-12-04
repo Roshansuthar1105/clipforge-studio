@@ -350,6 +350,11 @@ def ensure_instagram_compliant_clip(video_path: Path) -> tuple[Path, bool]:
         subprocess.run(ffmpeg_cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         return out_file, True
     except Exception as exc:
+        if out_file.exists():
+            try:
+                out_file.unlink()
+            except OSError:
+                pass
         logger.warning("[IG Reels] FFmpeg compliance optimization failed: %s; using original file", exc)
         return video_path, False
 
@@ -421,7 +426,7 @@ async def publish_instagram_reel(
     # ------------------------------------------------------------------ #
     # Execute 4-step upload flow                                           #
     # ------------------------------------------------------------------ #
-    upload_file, is_temp = ensure_instagram_compliant_clip(video_path)
+    upload_file, is_temp = await asyncio.to_thread(ensure_instagram_compliant_clip, video_path)
     try:
         # 300-second timeout to accommodate large file uploads
         async with httpx.AsyncClient(timeout=300) as client:

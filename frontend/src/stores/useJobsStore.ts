@@ -1,6 +1,31 @@
 import { create } from 'zustand';
 import type { Job, PublishRecord } from '../types';
 import { apiClient, showToast } from '../api/client';
+import { useSubtitleStore } from './useSubtitleStore';
+import { usePublishStore } from './usePublishStore';
+
+function restartPollingForJobKind(
+  jobId: string,
+  matchingJob: Job | undefined,
+  startStudioPolling: (id: string) => void
+) {
+  if (matchingJob?.kind === 'subtitle') {
+    useSubtitleStore.getState().startSubtitleJobPolling(jobId, matchingJob.current_clip_name || undefined);
+  } else if (matchingJob?.kind === 'publish') {
+    const publishStore = usePublishStore.getState();
+    if (matchingJob.is_batch) {
+      publishStore.startBatchPublishPolling(
+        jobId,
+        matchingJob.total_clips || 1,
+        matchingJob.current_clip_name || undefined
+      );
+    } else {
+      publishStore.startPublishPolling(jobId, matchingJob.current_clip_name || undefined);
+    }
+  } else {
+    startStudioPolling(jobId);
+  }
+}
 
 interface JobsState {
   activeJobId: string | null;
@@ -156,7 +181,10 @@ export const useJobsStore = create<JobsState>((set, get) => ({
         };
         set({ activeJob: normalizedJob });
 
-        const currentClipsCompleted = Number((job as any).clips_completed ?? (job as any).completed_clips ?? 0);
+        const filesCount = Array.isArray((job as any).files) ? (job as any).files.length : 0;
+        const currentClipsCompleted = Number(
+          job.current_clip ?? (job as any).clips_completed ?? (job as any).completed_clips ?? filesCount
+        );
         if (currentClipsCompleted > lastClipsCompleted) {
           lastClipsCompleted = currentClipsCompleted;
           window.dispatchEvent(new CustomEvent('clipforge:refresh-library'));
@@ -268,8 +296,8 @@ export const useJobsStore = create<JobsState>((set, get) => ({
         await apiClient.resumePublishJob(targetId, matchingJob.is_batch);
       } else {
         await apiClient.resumeJob(targetId);
-        get().startJobPolling(targetId);
       }
+      restartPollingForJobKind(targetId, matchingJob, get().startJobPolling);
       showToast('Resuming job from checkpoint...', 'success');
       get().loadJobsList();
       return true;
@@ -288,8 +316,8 @@ export const useJobsStore = create<JobsState>((set, get) => ({
         await apiClient.retryPublishJob(jobId, matchingJob.is_batch);
       } else {
         await apiClient.retryJob(jobId);
-        get().startJobPolling(jobId);
       }
+      restartPollingForJobKind(jobId, matchingJob, get().startJobPolling);
       showToast('Retrying from last failed stage...', 'info');
       get().loadJobsList();
       return true;

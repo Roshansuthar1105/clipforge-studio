@@ -12,6 +12,7 @@ import logging
 import subprocess
 import threading
 import urllib.parse
+import uuid
 from pathlib import Path
 from typing import Optional, Any, Dict, List
 
@@ -493,7 +494,7 @@ def transcribe_video_with_groq(
 
     client = get_groq_client(timeout=300.0, max_retries=3)
 
-    temp_audio = TRANSCRIPTS_DIR / f"{video_id}_temp.mp3"
+    temp_audio = TRANSCRIPTS_DIR / f"{video_id}_{uuid.uuid4().hex[:8]}_temp.mp3"
     try:
         logger.info("Extracting audio from %s for transcription...", video_path.name)
         extract_audio_for_transcription(video_path, temp_audio)
@@ -643,7 +644,7 @@ def translate_video_to_english_with_groq(video_path: Path, video_id: Optional[st
 
     client = get_groq_client(timeout=45.0, max_retries=1)
 
-    temp_audio = TRANSCRIPTS_DIR / f"{video_id}_temp_en.mp3"
+    temp_audio = TRANSCRIPTS_DIR / f"{video_id}_{uuid.uuid4().hex[:8]}_temp_en.mp3"
     try:
         logger.info("Extracting audio from %s for English translation...", video_path.name)
         extract_audio_for_transcription(video_path, temp_audio)
@@ -1313,7 +1314,7 @@ def get_clip_subtitles(clip_name: str) -> Dict[str, Any]:
 
     transcript = parent_transcript
 
-    if transcript and transcript.get("segments"):
+    if transcript and transcript.get("segments") and clip_end > clip_start:
         if meta and meta.get("has_prepended_hook") and float(meta.get("hook_duration", 0.0)) > 0:
             h_st = float(meta.get("hook_start", clip_start))
             h_dur = float(meta.get("hook_duration", 0.0))
@@ -1379,7 +1380,7 @@ def save_clip_subtitles(clip_name: str, data: Dict[str, Any]) -> None:
     else:
         custom_path = CLIPS_DIR / f"{Path(clip_name).name}.subtitles.json"
     custom_path.parent.mkdir(parents=True, exist_ok=True)
-    temp_path = custom_path.with_suffix(".tmp")
+    temp_path = custom_path.with_name(f".{custom_path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     with open(temp_path, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
     temp_path.replace(custom_path)

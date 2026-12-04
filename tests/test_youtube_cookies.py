@@ -235,6 +235,81 @@ class TestYouTubeCookiesManagement(unittest.TestCase):
         ctx_spy.assert_called()
         self.assertEqual(ctx_spy.call_args.kwargs.get("user_id"), "user_preview_99")
 
+    def test_fallback_cookies_use_ephemeral_copy_and_preserve_source(self):
+        with patch.dict(os.environ, {"YOUTUBE_COOKIES": SYNTHETIC_NETSCAPE_COOKIES}):
+            source_file = ytdlp_utils.find_cookies_file()
+            self.assertIsNotNone(source_file)
+            used_path = None
+            with ytdlp_utils.yt_dlp_options_context(user_id=None) as opts:
+                used_path = Path(opts["cookiefile"])
+                self.assertNotEqual(used_path.resolve(), source_file.resolve())
+                self.assertTrue(used_path.exists())
+                # Simulate yt-dlp mutating its cookiefile on exit
+                used_path.write_text("mutated", encoding="utf-8")
+
+            self.assertFalse(used_path.exists())
+            self.assertIn("SYNTHETIC_LOGIN_TOKEN_VALUE", source_file.read_text(encoding="utf-8"))
+
+    def test_client_chains_and_attempt_plan_and_error_selection(self):
+        # No cookies configured -> single cookieless pass, no android_vr
+        plan_no_cookies = ytdlp_utils.get_youtube_attempt_plan(user_id=None)
+        self.assertEqual(len(plan_no_cookies), 1)
+        for chain in plan_no_cookies[0][2]:
+            if chain:
+                self.assertNotIn("android_vr", chain)
+
+        # Cookies configured -> authed pass followed by cookieless fallback
+        with patch.dict(os.environ, {"YOUTUBE_COOKIES": SYNTHETIC_NETSCAPE_COOKIES}):
+            plan_with_cookies = ytdlp_utils.get_youtube_attempt_plan(user_id=None)
+            self.assertEqual(len(plan_with_cookies), 2)
+            self.assertTrue(plan_with_cookies[0][1])
+            self.assertFalse(plan_with_cookies[1][1])
+
+        picked = ytdlp_utils.pick_most_relevant_ytdlp_error([
+            RuntimeError("Sign in to confirm you're not a bot"),
+            RuntimeError("No player clients have been requested"),
+        ])
+        self.assertIn("bot", str(picked).lower())
+
+    def test_preview_accepts_schemeless_url_and_unwraps_entries(self):
+        client = TestClient(main.app)
+        mock_ydl_instance = MagicMock()
+        mock_ydl_instance.extract_info.return_value = {
+            "entries": [
+                {
+                    "id": "dQw4w9WgXcQ",
+                    "title": "Unwrapped Video",
+                    "uploader": "Channel",
+                    "duration": 90,
+                    "thumbnail": "https://example.com/thumb.jpg",
+                }
+            ]
+        }
+        mock_ydl_cm = MagicMock()
+        mock_ydl_cm.__enter__.return_value = mock_ydl_instance
+        mock_ydl_cm.__exit__.return_value = False
+
+        with (
+            patch("main.get_current_user_optional", return_value=None),
+            patch.object(main.yt_dlp, "YoutubeDL", return_value=mock_ydl_cm),
+        ):
+            resp = client.get("/api/preview?url=www.youtube.com/watch?v=dQw4w9WgXcQ")
+
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        self.assertEqual(body["title"], "Unwrapped Video")
+        self.assertEqual(body["video_id"], "dQw4w9WgXcQ")
+
+    def test_extract_video_id_supports_live_and_embed(self):
+        self.assertEqual(
+            main.extract_video_id("https://www.youtube.com/live/dQw4w9WgXcQ?feature=share"),
+            "dQw4w9WgXcQ",
+        )
+        self.assertEqual(
+            main.extract_video_id("https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ"),
+            "dQw4w9WgXcQ",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

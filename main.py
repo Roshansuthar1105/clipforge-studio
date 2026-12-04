@@ -91,6 +91,10 @@ from services.ytdlp_utils import (
     clean_ytdlp_error,
     init_cookies_from_env,
     get_youtube_client_chains,
+    get_youtube_attempt_plan,
+    unwrap_ytdlp_info,
+    pick_most_relevant_ytdlp_error,
+    ALLOWED_YOUTUBE_HOSTS,
 )
 
 import inspect
@@ -366,27 +370,32 @@ def find_cached_source(download_folder: Path, video_id: str) -> Path | None:
     return None
 
 
-def check_url(url: str):
-    """Accept standard YouTube video URLs only."""
-    parsed = urlparse(url.strip())
+def normalize_youtube_url(url: str) -> str:
+    """Normalize a YouTube URL by adding https:// if the scheme was omitted."""
+    cleaned = str(url or "").strip()
+    if not cleaned:
+        return ""
+    if not cleaned.startswith(("http://", "https://")):
+        candidate = f"https://{cleaned.lstrip('/')}"
+        parsed = urlparse(candidate)
+        host = (parsed.hostname or "").lower()
+        if host in ALLOWED_YOUTUBE_HOSTS:
+            return candidate
+    return cleaned
+
+
+def check_url(url: str) -> str:
+    """Accept standard YouTube video URLs only and return the normalized URL."""
+    normalized = normalize_youtube_url(url)
+    parsed = urlparse(normalized)
     host = (parsed.hostname or "").lower()
 
-    allowed_hosts = {
-        "youtube.com",
-        "www.youtube.com",
-        "m.youtube.com",
-        "music.youtube.com",
-        "youtu.be",
-        "www.youtu.be",
-        "youtube-nocookie.com",
-        "www.youtube-nocookie.com",
-    }
-
-    if parsed.scheme not in ("http", "https") or host not in allowed_hosts:
+    if parsed.scheme not in ("http", "https") or host not in ALLOWED_YOUTUBE_HOSTS:
         raise HTTPException(
             status_code=400,
             detail="Please provide a valid YouTube URL.",
         )
+    return normalized
 
 
 def contains_emoji(text: str) -> bool:
@@ -635,10 +644,15 @@ def process_job(
                 message=f"Using downloaded source: {source_path.name}",
             )
         else:
-            video_id = extract_video_id(request.url)
+            target_url = normalize_youtube_url(request.url)
+            video_id = extract_video_id(target_url)
 
             # Check if we already have this exact video on disk
-            cached = find_cached_source(download_folder, video_id) if video_id else None
+            cached = (
+                (find_cached_source(download_folder, video_id) or find_cached_source(DOWNLOAD_DIR, video_id))
+                if video_id
+                else None
+            )
 
             if cached:
                 source_path = cached
@@ -727,12 +741,12 @@ def process_job(
                 }
 
                 download_success = False
-                last_dl_error = None
+                dl_errors: list[Exception] = []
                 prepared_name = None
-                client_candidates = get_youtube_client_chains()
-                auth_modes = [(user_id, True), (None, False)]
+                dl_started_at = time.time()
+                attempt_plan = get_youtube_attempt_plan(user_id=user_id)
 
-                for attempt_uid, attempt_fallback in auth_modes:
+                for attempt_uid, attempt_fallback, client_candidates in attempt_plan:
                     for dl_clients in client_candidates:
                         try:
                             with yt_dlp_options_context(
@@ -742,11 +756,15 @@ def process_job(
                                 allow_env_fallback=attempt_fallback,
                             ) as current_opts:
                                 with yt_dlp.YoutubeDL(current_opts) as downloader:
-                                    info = downloader.extract_info(
-                                        request.url.strip(),
+                                    raw_info = downloader.extract_info(
+                                        target_url,
                                         download=True,
                                     )
-                                    prepared_name = downloader.prepare_filename(info)
+                                    extracted = unwrap_ytdlp_info(raw_info)
+                                    if not extracted:
+                                        raise RuntimeError("yt-dlp returned empty video metadata")
+                                    info = extracted
+                                    prepared_name = downloader.prepare_filename(extracted)
                                     download_success = True
                                     break
                         except Exception as dl_err:
@@ -754,29 +772,38 @@ def process_job(
                                 raise JobPausedError("Download paused by user") from dl_err
                             if cancel_event and cancel_event.is_set():
                                 raise RuntimeError("Download cancelled by user") from dl_err
-                            last_dl_error = dl_err
+                            dl_errors.append(dl_err)
                             continue
                     if download_success:
                         break
 
                 if not download_success or not prepared_name:
-                    err_msg = clean_ytdlp_error(last_dl_error or "Unknown download failure")
+                    best_err = pick_most_relevant_ytdlp_error(dl_errors, "Unknown download failure")
+                    err_msg = clean_ytdlp_error(best_err)
                     raise RuntimeError(f"Download failed: {err_msg}")
 
                 # yt-dlp may change the extension after merging streams.
                 guessed = Path(prepared_name)
-                possible_paths: list[Path] = [guessed, guessed.with_suffix(".mp4")]
+                possible_paths: list[Path] = [
+                    guessed,
+                    guessed.with_suffix(".mp4"),
+                    guessed.with_suffix(".mkv"),
+                    guessed.with_suffix(".webm"),
+                ]
 
-                if not any(p.exists() for p in possible_paths):
-                    # Fall back: scan the folder for any file containing the video ID
+                if not any(p.exists() and p.stat().st_size > 0 for p in possible_paths):
                     if video_id:
                         possible_paths += [
-                            p for p in download_folder.glob(f"*{video_id}*") if p.is_file()
+                            p for p in download_folder.glob(f"*{video_id}*")
+                            if p.is_file() and p.suffix.lower() in (".mp4", ".mkv", ".webm")
                         ]
-                    possible_paths += [
-                        p for p in download_folder.glob("*") if p.is_file()
-                        and p.suffix.lower() in (".mp4", ".mkv", ".webm")
-                    ]
+                    else:
+                        possible_paths += [
+                            p for p in download_folder.glob("*")
+                            if p.is_file()
+                            and p.suffix.lower() in (".mp4", ".mkv", ".webm")
+                            and p.stat().st_mtime >= (dl_started_at - 2.0)
+                        ]
 
                 source_path = next(
                     (p for p in possible_paths if p.exists() and p.stat().st_size > 0),
@@ -1659,8 +1686,8 @@ def cache_check(url: str):
     if local_candidate:
         return {"cached": True, "video_id": None, "file": local_candidate.name}
 
-    check_url(url)
-    video_id = extract_video_id(url)
+    target_url = check_url(url)
+    video_id = extract_video_id(target_url)
     if not video_id:
         return {"cached": False, "video_id": None}
 
@@ -1678,6 +1705,9 @@ def _resolve_local_download_from_input(raw_url: str) -> Path | None:
         rel_name = parsed_path.split("/media/downloads/", 1)[1]
         return find_file_in_dir(DOWNLOAD_DIR, urllib.parse.unquote(rel_name))
     if not cleaned.startswith(("http://", "https://")):
+        candidate_host = (urlparse(f"https://{cleaned.lstrip('/')}").hostname or "").lower()
+        if candidate_host in ALLOWED_YOUTUBE_HOSTS:
+            return None
         return find_file_in_dir(DOWNLOAD_DIR, urllib.parse.unquote(cleaned))
     return None
 
@@ -1700,38 +1730,46 @@ def preview_video(url: str, authorization: Optional[str] = Header(None)):
             "cached": True,
         }
 
-    check_url(url)
+    target_url = check_url(url)
     user = get_current_user_optional(authorization)
     user_id = user["id"] if user else None
 
-    # Try client chains in order of reliability (default first, then fallbacks, then cookieless)
-    client_chains = get_youtube_client_chains()
-    auth_modes = [(user_id, True), (None, False)]
+    attempt_plan = get_youtube_attempt_plan(user_id=user_id)
+    preview_extra_opts = {
+        "skip_download": True,
+        "ignore_no_formats_error": True,
+        "noplaylist": True,
+        "socket_timeout": 15,
+        "retries": 1,
+        "extractor_retries": 1,
+    }
 
-    last_error = None
+    errors: list[Exception] = []
     info = None
 
-    for attempt_uid, attempt_fallback in auth_modes:
+    for attempt_uid, attempt_fallback, client_chains in attempt_plan:
         for clients in client_chains:
             try:
                 with yt_dlp_options_context(
-                    extra_opts={"skip_download": True, "ignore_no_formats_error": True},
+                    extra_opts=preview_extra_opts,
                     player_clients=clients,
                     user_id=attempt_uid,
                     allow_env_fallback=attempt_fallback,
                 ) as ydl_opts:
                     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                        info = ydl.extract_info(url.strip(), download=False)
-                        if info and info.get("title"):
+                        extracted = unwrap_ytdlp_info(ydl.extract_info(target_url, download=False))
+                        if extracted and extracted.get("title"):
+                            info = extracted
                             break
             except Exception as error:
-                last_error = error
+                errors.append(error)
                 continue
         if info and info.get("title"):
             break
 
     if not info:
-        cleaned_msg = clean_ytdlp_error(last_error or "Could not extract video metadata")
+        best_err = pick_most_relevant_ytdlp_error(errors, "Could not extract video metadata")
+        cleaned_msg = clean_ytdlp_error(best_err)
         raise HTTPException(
             status_code=400,
             detail=f"Unable to load preview for this video: {cleaned_msg[:400]}",
@@ -1753,6 +1791,9 @@ def preview_video(url: str, authorization: Optional[str] = Header(None)):
         # Pick best resolution thumbnail if available
         thumbnail = thumbnails[-1].get("url", thumbnail)
 
+    resolved_video_id = info.get("id") or extract_video_id(target_url)
+    is_cached = bool(resolved_video_id and find_cached_source(DOWNLOAD_DIR, resolved_video_id))
+
     return {
         "title": info.get("title") or "YouTube Video",
         "channel": info.get("uploader") or info.get("channel") or "YouTube Creator",
@@ -1761,7 +1802,8 @@ def preview_video(url: str, authorization: Optional[str] = Header(None)):
         "thumbnail": thumbnail,
         "view_count": info.get("view_count"),
         "upload_date": info.get("upload_date"),
-        "video_id": info.get("id") or extract_video_id(url),
+        "video_id": resolved_video_id,
+        "cached": is_cached,
     }
 
 
@@ -1778,7 +1820,7 @@ def create_job(request: ClipRequest, authorization: Optional[str] = Header(None)
                 detail=f"Source file '{Path(request.source_file).name}' not found in downloads folder.",
             )
     else:
-        check_url(request.url)
+        request.url = check_url(request.url)
 
     job_id = uuid.uuid4().hex
     cancel_event = threading.Event()

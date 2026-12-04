@@ -3,6 +3,15 @@ import type { DownloadItem, VideoMetadata, ViralMoment } from '../types';
 import { apiClient, showToast } from '../api/client';
 import { calculateMaxClipsForRange } from '../utils/clipUtils';
 
+let viralPollTimer: ReturnType<typeof window.setInterval> | null = null;
+
+function clearViralPollTimer() {
+  if (viralPollTimer !== null) {
+    window.clearInterval(viralPollTimer);
+    viralPollTimer = null;
+  }
+}
+
 function extractLocalDownloadFilename(input: string): string | null {
   const trimmed = (input || '').trim();
   if (!trimmed) return null;
@@ -129,19 +138,34 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   viralBurnSubtitles: true,
   viralIncludeTeaser: true,
 
-  setUrl: (url) => set({ url, sourceFile: extractLocalDownloadFilename(url) }),
+  setUrl: (url) => set((state) => {
+    const nextSource = extractLocalDownloadFilename(url);
+    const changed = url.trim() !== state.url.trim();
+    return {
+      url,
+      sourceFile: nextSource,
+      ...(changed ? { metadata: null, cached: false } : {}),
+    };
+  }),
 
-  clearUrl: () => set((state) => ({
-    url: '',
-    sourceFile: null,
-    metadata: null,
-    cached: false,
-    titleText: '',
-    startTime: 0,
-    endTime: 0,
-    maxClips: calculateMaxClipsForRange(0, 0, state.clipLength, 300),
-    viralMoments: []
-  })),
+  clearUrl: () => {
+    clearViralPollTimer();
+    set((state) => ({
+      url: '',
+      sourceFile: null,
+      metadata: null,
+      cached: false,
+      titleText: '',
+      startTime: 0,
+      endTime: 0,
+      maxClips: calculateMaxClipsForRange(0, 0, state.clipLength, 300),
+      isScanningViral: false,
+      viralScanProgress: 0,
+      viralScanStage: '',
+      viralScanJobId: null,
+      viralMoments: []
+    }));
+  },
 
   loadDownloadedVideos: async () => {
     set({ isLoadingDownloads: true });
@@ -190,18 +214,24 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       return;
     }
 
+    const normalizedUrl = !/^https?:\/\//i.test(trimmed) && /^(?:www\.|m\.|music\.)?(?:youtube\.com|youtu\.be|youtube-nocookie\.com)\//i.test(trimmed)
+      ? `https://${trimmed}`
+      : trimmed;
+
     set({ isLoadingPreview: true, sourceFile: null });
     try {
-      const meta = await apiClient.getVideoPreview(trimmed);
-      const cacheCheck = await apiClient.checkCache(trimmed).catch(() => ({ cached: false }));
+      const meta = await apiClient.getVideoPreview(normalizedUrl);
+      const cacheCheck = meta.cached !== undefined
+        ? { cached: meta.cached }
+        : await apiClient.checkCache(normalizedUrl).catch(() => ({ cached: false }));
       const cleanTitle = cleanVideoTitle(meta.title || '');
 
       const nextDuration = meta.duration || 300;
       set({
-        url: trimmed,
+        url: normalizedUrl,
         sourceFile: null,
         metadata: meta,
-        cached: !!cacheCheck.cached,
+        cached: Boolean(meta.cached || cacheCheck.cached),
         titleText: cleanTitle,
         startTime: 0,
         endTime: nextDuration,
@@ -212,8 +242,8 @@ export const useStudioStore = create<StudioState>((set, get) => ({
 
       showToast(`Loaded "${meta.title?.slice(0, 40)}..."`, 'info');
     } catch (err: any) {
-      set({ isLoadingPreview: false });
-      const detail = err.response?.data?.detail || 'Failed to fetch video details';
+      set({ isLoadingPreview: false, metadata: null, cached: false });
+      const detail = err.response?.data?.detail || err.message || 'Failed to fetch video details';
       if (/bot|sign in|cookies/i.test(detail)) {
         showToast('YouTube bot check triggered. Open Accounts → Cookies (Bot Bypass) to save your YouTube cookies.', 'warning');
       } else {
@@ -258,6 +288,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   setTitleText: (titleText) => set({ titleText }),
 
   scanViralMoments: async () => {
+    clearViralPollTimer();
     const { url, sourceFile, viralMaxClips, viralMinDuration, viralMaxDuration, viralForceRefresh } = get();
     if (!url.trim() && !sourceFile) {
       showToast('Please enter a YouTube URL or select a downloaded video first', 'warning');
@@ -279,7 +310,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       });
       set({ viralScanJobId: job_id });
 
-      const pollInterval = window.setInterval(async () => {
+      viralPollTimer = window.setInterval(async () => {
         try {
           const status = await apiClient.getViralScanStatus(job_id);
           set({
@@ -288,7 +319,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
           });
 
           if (status.status === 'completed' && status.result) {
-            window.clearInterval(pollInterval);
+            clearViralPollTimer();
             const moments = status.result.moments || [];
             try {
               localStorage.setItem('clipforge_viral_moments', JSON.stringify(moments));
@@ -303,7 +334,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
             get().loadSavedViralScans();
             showToast(`Detected ${moments.length} viral moments!`, 'success');
           } else if (status.status === 'failed') {
-            window.clearInterval(pollInterval);
+            clearViralPollTimer();
             set({
               isScanningViral: false,
               viralScanJobId: null,
@@ -318,7 +349,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
             }
           }
         } catch (pollErr: any) {
-          window.clearInterval(pollInterval);
+          clearViralPollTimer();
           set({
             isScanningViral: false,
             viralScanJobId: null,
@@ -383,7 +414,11 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         clip_length: isPreview ? Math.min(30, s.clipLength) : s.clipLength,
         max_clips: isPreview ? 1 : s.maxClips,
         start_time: s.startTime,
-        end_time: isPreview ? s.startTime + Math.min(30, s.clipLength) : s.endTime,
+        ...(isPreview
+          ? { end_time: s.startTime + Math.min(30, s.clipLength) }
+          : s.endTime > s.startTime
+            ? { end_time: s.endTime }
+            : {}),
         is_preview: isPreview,
         video_title: s.titleText.trim() || s.metadata?.title || undefined,
         title: s.titleText.trim(),
