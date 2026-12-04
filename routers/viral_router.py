@@ -64,6 +64,52 @@ def _find_source_in_downloads(target_name_or_id: str) -> Optional[Path]:
     return None
 
 
+def _normalize_viral_headings(moments: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Ensure every viral moment has a concise 3-5 word heading."""
+    for idx, m in enumerate(moments):
+        raw = str(m.get("headline") or "").strip()
+        words = raw.split()
+        if len(words) > 5:
+            m["headline"] = " ".join(words[:5])
+        elif len(words) < 3:
+            hook_words = str(m.get("hook") or "").strip().split()
+            if len(hook_words) >= 3:
+                m["headline"] = " ".join(hook_words[:5])
+            else:
+                m["headline"] = f"Viral Highlight Clip {idx + 1}"
+    return moments
+
+
+@router.get("/saved/list")
+def list_saved_viral_scans():
+    """List all previously scanned videos with cached viral moments."""
+    transcripts_dir = BASE_DIR / "transcripts"
+    if not transcripts_dir.exists():
+        return {"scans": []}
+    scans: List[Dict[str, Any]] = []
+    for p in transcripts_dir.glob("*.viral_moments.json"):
+        try:
+            with open(p, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            moments = data.get("moments") or []
+            if not moments:
+                continue
+            top_score = max((int(m.get("virality_score", 0)) for m in moments), default=0)
+            scans.append({
+                "video_id": data.get("video_id") or p.name.replace(".viral_moments.json", ""),
+                "video_title": data.get("video_title") or data.get("source_file") or p.stem,
+                "source_file": data.get("source_file"),
+                "duration": data.get("duration", 0),
+                "total_moments": len(moments),
+                "top_score": top_score,
+                "updated_at": p.stat().st_mtime,
+            })
+        except Exception:
+            continue
+    scans.sort(key=lambda x: x.get("updated_at", 0), reverse=True)
+    return {"scans": scans}
+
+
 @router.get("/{video_id}")
 def get_cached_viral_moments(video_id: str):
     """Retrieve pre-computed viral moments for a video ID if available."""
@@ -171,10 +217,18 @@ def detect_viral_moments_endpoint(payload: ViralDetectRequest):
             force_refresh=payload.force_refresh,
         )
 
+        data["moments"] = _normalize_viral_headings(data.get("moments") or [])
         data["video_title"] = video_title
         data["source_file"] = target_video.name
         data["has_groq_key"] = bool(get_groq_api_key())
         data["success"] = True
+        try:
+            cache_path = BASE_DIR / "transcripts" / f"{data.get('video_id') or video_id}.viral_moments.json"
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            with open(cache_path, "w", encoding="utf-8") as cf:
+                json.dump(data, cf, indent=2)
+        except Exception:
+            pass
         return data
 
     except Exception as exc:
@@ -292,10 +346,18 @@ def _run_viral_scan_job(job_id: str, payload: ViralDetectRequest) -> None:
                 max_duration=payload.max_duration,
                 force_refresh=payload.force_refresh,
             )
+            data["moments"] = _normalize_viral_headings(data.get("moments") or [])
             data["video_title"] = video_title
             data["source_file"] = target_video.name
             data["has_groq_key"] = bool(get_groq_api_key())
             data["success"] = True
+            try:
+                cache_path = BASE_DIR / "transcripts" / f"{data.get('video_id') or video_id}.viral_moments.json"
+                cache_path.parent.mkdir(parents=True, exist_ok=True)
+                with open(cache_path, "w", encoding="utf-8") as cf:
+                    json.dump(data, cf, indent=2)
+            except Exception:
+                pass
         except Exception as exc:
             logger.error("Async viral detection failed: %s; activating fallback", exc)
             from services.viral_moment_service import (

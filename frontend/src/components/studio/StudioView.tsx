@@ -64,12 +64,16 @@ export const StudioView: React.FC = () => {
     viralBurnSubtitles,
     viralIncludeTeaser,
     setViralSetting,
+    savedViralScans,
+    loadSavedViralScans,
+    loadCachedViralScan,
     submitStudioJob,
   } = useStudioStore();
 
   useEffect(() => {
     loadDownloadedVideos();
-  }, [loadDownloadedVideos]);
+    loadSavedViralScans();
+  }, [loadDownloadedVideos, loadSavedViralScans]);
 
   const { startJobPolling } = useJobsStore();
 
@@ -610,6 +614,28 @@ export const StudioView: React.FC = () => {
                 <span>Auto-Burn Word-by-Word Subtitles</span>
               </label>
             </div>
+
+            {savedViralScans.length > 0 && (
+              <div className="flex flex-wrap items-center gap-2 rounded-2xl border border-border bg-[#0c0e14] px-3 py-2 text-xs">
+                <span className="font-semibold text-muted-foreground">Load Saved Scan:</span>
+                <select
+                  defaultValue=""
+                  onChange={(e) => {
+                    if (e.target.value) loadCachedViralScan(e.target.value);
+                  }}
+                  className="max-w-xs rounded-lg border border-border bg-slate-900 px-2.5 py-1 text-xs text-foreground"
+                >
+                  <option value="" disabled>
+                    Select a previously scanned video...
+                  </option>
+                  {savedViralScans.map((s) => (
+                    <option key={s.video_id} value={s.video_id}>
+                      {s.video_title} ({s.total_moments} clips · Top {s.top_score}/100)
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
 
             {viralMoments.length > 0 && (
               <div className="flex flex-col gap-3 pt-1">

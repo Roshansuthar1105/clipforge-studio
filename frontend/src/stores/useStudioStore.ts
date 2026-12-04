@@ -55,6 +55,17 @@ interface StudioState {
   viralScanProgress: number;
   viralScanStage: string;
   viralForceRefresh: boolean;
+  savedViralScans: Array<{
+    video_id: string;
+    video_title: string;
+    source_file?: string;
+    duration: number;
+    total_moments: number;
+    top_score: number;
+    updated_at: number;
+  }>;
+  loadSavedViralScans: () => Promise<void>;
+  loadCachedViralScan: (videoId: string) => Promise<void>;
   viralMoments: ViralMoment[];
   viralMaxClips: number;
   viralMinDuration: number;
@@ -103,7 +114,15 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   viralScanProgress: 0,
   viralScanStage: '',
   viralForceRefresh: false,
-  viralMoments: [],
+  savedViralScans: [],
+  viralMoments: (() => {
+    try {
+      const raw = localStorage.getItem('clipforge_viral_moments');
+      return raw ? JSON.parse(raw) : [];
+    } catch {
+      return [];
+    }
+  })(),
   viralMaxClips: 5,
   viralMinDuration: 30,
   viralMaxDuration: 65,
@@ -266,6 +285,9 @@ export const useStudioStore = create<StudioState>((set, get) => ({
           if (status.status === 'completed' && status.result) {
             window.clearInterval(pollInterval);
             const moments = status.result.moments || [];
+            try {
+              localStorage.setItem('clipforge_viral_moments', JSON.stringify(moments));
+            } catch {}
             set({
               viralMoments: moments,
               isScanningViral: false,
@@ -273,6 +295,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
               viralScanProgress: 100,
               viralScanStage: 'Scan complete',
             });
+            get().loadSavedViralScans();
             showToast(`Detected ${moments.length} viral moments!`, 'success');
           } else if (status.status === 'failed') {
             window.clearInterval(pollInterval);
@@ -307,6 +330,32 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   },
 
   setViralSetting: (key, val) => set({ [key]: val } as any),
+
+  loadSavedViralScans: async () => {
+    try {
+      const res = await apiClient.listSavedViralScans();
+      set({ savedViralScans: res.scans || [] });
+    } catch {
+      // ignore
+    }
+  },
+
+  loadCachedViralScan: async (videoId: string) => {
+    try {
+      const data = await apiClient.getCachedViralMoments(videoId);
+      const moments = data.moments || [];
+      try {
+        localStorage.setItem('clipforge_viral_moments', JSON.stringify(moments));
+      } catch {}
+      set({
+        viralMoments: moments,
+        ...(data.source_file ? { sourceFile: data.source_file } : {}),
+      });
+      showToast(`Loaded ${moments.length} saved viral moments!`, 'success');
+    } catch {
+      showToast('Failed to load saved viral scan', 'error');
+    }
+  },
 
   submitStudioJob: async (isPreview = false) => {
     const s = get();

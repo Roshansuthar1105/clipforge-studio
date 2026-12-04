@@ -408,6 +408,30 @@ export const apiClient = {
     const res = await api.get(`/api/viral-moments/detect-status/${encodeURIComponent(jobId)}`);
     return res.data;
   },
+  async listSavedViralScans(): Promise<{
+    scans: Array<{
+      video_id: string;
+      video_title: string;
+      source_file?: string;
+      duration: number;
+      total_moments: number;
+      top_score: number;
+      updated_at: number;
+    }>;
+  }> {
+    const res = await api.get('/api/viral-moments/saved/list');
+    return res.data;
+  },
+  async getCachedViralMoments(videoId: string): Promise<{
+    video_id: string;
+    video_title?: string;
+    source_file?: string;
+    duration?: number;
+    moments: ViralMoment[];
+  }> {
+    const res = await api.get(`/api/viral-moments/${encodeURIComponent(videoId)}`);
+    return res.data;
+  },
   async sliceViralMoments(payload: {
     moments: ViralMoment[];
     url?: string;

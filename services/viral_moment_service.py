@@ -254,6 +254,22 @@ def detect_viral_moments_with_ai(
                 })
 
             if validated_moments:
+                if len(validated_moments) < max_moments:
+                    extra = fallback_heuristic_viral_detection(
+                        transcript_data,
+                        max_moments=max_moments,
+                        min_duration=min_duration,
+                        max_duration=max_duration,
+                    )
+                    for cand in extra:
+                        if len(validated_moments) >= max_moments:
+                            break
+                        overlaps = any(
+                            not (cand["end_time"] <= vm["start_time"] + 3.0 or cand["start_time"] >= vm["end_time"] - 3.0)
+                            for vm in validated_moments
+                        )
+                        if not overlaps:
+                            validated_moments.append(cand)
                 validated_moments.sort(key=lambda x: x["virality_score"], reverse=True)
                 logger.info("Successfully discovered %d viral moments via %s", len(validated_moments), model_name)
                 return validated_moments[:max_moments]
