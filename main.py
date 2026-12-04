@@ -956,6 +956,23 @@ def process_job(
         source_has_audio = has_audio_stream(source_path)
 
         # Build clip specifications up front so workers can process clips concurrently
+        _generic_titles = {"my video", "untitled", "clip", "video", "viral highlights"}
+        _req_title = (request.title or "").strip()
+        _is_title_undefined = (not _req_title) or (_req_title.lower() in _generic_titles)
+        _shared_ai_title: str | None = None
+
+        if _is_title_undefined:
+            from services.viral_moment_service import generate_clip_title_with_ai
+            _context = (
+                request.video_title
+                or request.source_title
+                or (info.get("title") if isinstance(info, dict) else None)
+                or (source_path.stem if source_path else "")
+                or "Video Clip"
+            )
+            _clean_fallback = clean_source_video_title(str(_context))
+            _shared_ai_title = generate_clip_title_with_ai(str(_context), fallback_title=_clean_fallback)
+
         clip_specs = []
         for index in range(count):
             current_moment = active_moments[index] if active_moments and index < len(active_moments) else None
@@ -963,17 +980,25 @@ def process_job(
                 clip_start = float(current_moment.get("start_time", start))
                 clip_end_val = float(current_moment.get("end_time", clip_start + request.clip_length))
                 clip_duration = min(clip_end_val - clip_start, 180.0)
-                raw_title = str(current_moment.get("headline") or request.title or "Viral Clip").strip()
+                moment_headline = str(current_moment.get("headline") or "").strip()
+                if moment_headline:
+                    raw_title = moment_headline
+                elif not _is_title_undefined:
+                    raw_title = _req_title
+                else:
+                    from services.viral_moment_service import generate_clip_title_with_ai
+                    _m_ctx = str(current_moment.get("summary") or current_moment.get("text") or "").strip()
+                    raw_title = (
+                        generate_clip_title_with_ai(_m_ctx, fallback_title=_shared_ai_title or "Viral Clip")
+                        if _m_ctx
+                        else (_shared_ai_title or "Viral Clip")
+                    )
             else:
                 clip_start = start + index * request.clip_length
                 if clip_start >= end:
                     break
                 clip_duration = min(request.clip_length, end - clip_start)
-                raw_title = (request.title or "").strip()
-                if not raw_title or raw_title.lower() in ("my video", "untitled", "clip", "video"):
-                    raw_title = clean_source_video_title(
-                        request.video_title or request.source_title or (source_path.stem if source_path else "") or "clip"
-                    )
+                raw_title = _shared_ai_title if _is_title_undefined else _req_title
             clip_specs.append((index, current_moment, clip_start, clip_duration, raw_title))
 
         actual_count = len(clip_specs)
@@ -1112,11 +1137,18 @@ def process_job(
                 formatted_title = raw_title
 
             title = formatted_title if request.show_title else ""
-            part_format_template = getattr(request, "part_format", None) or "Part {part}"
+            raw_part_fmt = getattr(request, "part_format", None) or "Part {part}/{total}"
+            if raw_part_fmt == "Part {part}":
+                raw_part_fmt = "Part {part}/{total}"
             if has_part_in_title:
                 part = ""
-            elif request.show_parts and not current_moment:
-                part = part_format_template.replace("{part}", str(index + 1))
+            elif not current_moment:
+                # Part-wise clipping: automatically add Part X/Total subheading in safe zone
+                part = (
+                    raw_part_fmt
+                    .replace("{part}", str(index + 1))
+                    .replace("{total}", str(actual_count))
+                )
             elif request.show_parts and current_moment:
                 part = f"Viral #{index + 1}"
             else:

@@ -268,10 +268,11 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         start_time: s.startTime,
         end_time: isPreview ? s.startTime + Math.min(30, s.clipLength) : s.endTime,
         is_preview: isPreview,
-        video_title: s.titleText || s.metadata?.title || undefined,
-        title: s.titleText || s.metadata?.title || undefined,
+        video_title: s.titleText.trim() || s.metadata?.title || undefined,
+        title: s.titleText.trim(),
         show_title: false,
-        show_parts: false,
+        show_parts: s.slicingMode === 'parts',
+        part_format: 'Part {part}/{total}',
       };
 
       if (s.slicingMode === 'viral' && s.viralMoments.length > 0) {

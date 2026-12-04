@@ -509,3 +509,60 @@ def detect_viral_moments_for_video(
         logger.warning("Could not cache viral moments: %s", exc)
 
     return result
+
+
+def generate_clip_title_with_ai(context_text: str, fallback_title: str = "") -> str:
+    """
+    Generate a concise, engaging 4 to 7 word title using Groq LLM.
+    Falls back to a cleaned 4-7 word slice of fallback_title if AI is unavailable.
+    """
+    def _normalize_words(text: str) -> list[str]:
+        cleaned = re.sub(r"[\"'`]+", "", str(text or "")).strip()
+        cleaned = re.sub(r"\s+", " ", cleaned)
+        return [w for w in cleaned.split(" ") if w]
+
+    def _fallback() -> str:
+        words = _normalize_words(fallback_title or context_text or "Must Watch Viral Video Clip")
+        if len(words) > 7:
+            words = words[:7]
+        elif len(words) < 4:
+            pad = ["Must", "Watch", "Video", "Clip"]
+            words = (words + pad)[:4]
+        return " ".join(words)
+
+    context = str(context_text or "").strip()
+    if not context:
+        return _fallback()
+
+    api_key = get_groq_api_key()
+    if not api_key:
+        return _fallback()
+
+    try:
+        client = get_groq_client(timeout=20.0, max_retries=1)
+        prompt = (
+            "Generate a single catchy, clear, human-readable video title of strictly 4 to 7 words "
+            "based on the following context. Return ONLY the title text, with no quotes, no numbering, "
+            "and no extra explanation.\n\n"
+            f"Context: {context[:1500]}"
+        )
+        for model_name in ("llama-3.3-70b-versatile", "openai/gpt-oss-20b"):
+            try:
+                resp = client.chat.completions.create(
+                    model=model_name,
+                    messages=[{"role": "user", "content": prompt}],
+                    temperature=0.5,
+                    max_tokens=32,
+                )
+                raw = (resp.choices[0].message.content or "").strip()
+                words = _normalize_words(raw)
+                if 4 <= len(words) <= 7:
+                    return " ".join(words)
+                if len(words) > 7:
+                    return " ".join(words[:7])
+            except Exception as exc:
+                logger.warning("AI title generation failed with %s: %s", model_name, exc)
+    except Exception as exc:
+        logger.warning("AI title generation fallback: %s", exc)
+
+    return _fallback()
