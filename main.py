@@ -92,7 +92,18 @@ from services.ytdlp_utils import (
     init_cookies_from_env,
 )
 
-app = FastAPI(title="ClipForge Studio")
+import inspect
+
+_fastapi_kwargs: Dict[str, Any] = {"title": "ClipForge Studio"}
+if "telemetry" in inspect.signature(FastAPI.__init__).parameters:
+    _fastapi_kwargs["telemetry"] = {
+        "tracing": False,
+        "metrics": False,
+        "logs": False,
+        "operation_spans": False,
+        "auto_configure": False,
+    }
+app = FastAPI(**_fastapi_kwargs)
 
 logger = logging.getLogger("clipforge")
 
