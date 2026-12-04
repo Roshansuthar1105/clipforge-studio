@@ -203,6 +203,15 @@ export const apiClient = {
     const res = await api.post('/publish', payload);
     return res.data;
   },
+
+  async generatePublishCaption(payload: {
+    title: string;
+    platform: string;
+    context?: string;
+  }): Promise<{ hook: string; description: string; hashtags: string[]; formatted_caption: string }> {
+    const res = await api.post('/publish/generate-caption', payload);
+    return res.data;
+  },
   async publishBatch(payload: any): Promise<{ batch_id: string; total_clips: number }> {
     const res = await api.post('/publish/batch', payload);
     return res.data;

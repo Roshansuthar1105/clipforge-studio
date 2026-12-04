@@ -7,11 +7,12 @@ import {
   Zap,
   Clock,
   Check,
+  Sparkles,
 } from 'lucide-react';
 import { usePublishStore } from '../../stores/usePublishStore';
 import { useAccountsStore } from '../../stores/useAccountsStore';
 import { useScheduleStore } from '../../stores/useScheduleStore';
-import { showToast } from '../../api/client';
+import { apiClient, showToast } from '../../api/client';
 import { useLockBodyScroll } from '../../hooks/useLockBodyScroll';
 import { toLocalDateTimeInputValue } from '../../utils/clipUtils';
 
@@ -41,10 +42,37 @@ export const PublishModal: React.FC = () => {
 
   const [scheduledDateTime, setScheduledDateTime] = useState<string>(() => toLocalDateTimeInputValue());
   const [isScheduling, setIsScheduling] = useState(false);
+  const [isGeneratingCaption, setIsGeneratingCaption] = useState(false);
 
   if (!modalOpen) return null;
 
   const HASHTAG_PRESETS = ['shorts', 'reels', 'viral', 'trending', 'fyp', 'clipforge'];
+
+  const handleGenerateAiCaption = async () => {
+    setIsGeneratingCaption(true);
+    try {
+      const selectedAccs = accounts.filter((a) => selectedAccountIds.has(a.id));
+      const hasIg = selectedAccs.some((a) => a.platform === 'instagram');
+      const platform = hasIg ? 'instagram' : 'youtube';
+      const baseTitle =
+        title.trim() ||
+        clips[0]?.name?.replace(/\.[^/.]+$/, '').replace(/_/g, ' ') ||
+        'Viral Video Clip';
+      const res = await apiClient.generatePublishCaption({
+        title: baseTitle,
+        platform,
+        context: caption.trim(),
+      });
+      if (res?.formatted_caption) {
+        setCaption(res.formatted_caption);
+        showToast('AI caption & hashtags generated!', 'success');
+      }
+    } catch (err: any) {
+      showToast(err?.response?.data?.detail || 'Failed to generate AI caption', 'error');
+    } finally {
+      setIsGeneratingCaption(false);
+    }
+  };
 
   const handleAction = async () => {
     if (selectedAccountIds.size === 0) {
@@ -313,8 +341,23 @@ export const PublishModal: React.FC = () => {
 
           {/* Caption & Hashtags */}
           <div>
-            <div className="flex items-center justify-between mb-2">
-              <label className="text-xs text-slate-400 font-semibold">Caption & Description</label>
+            <div className="flex items-center justify-between mb-2 gap-2 flex-wrap">
+              <div className="flex items-center gap-2">
+                <label className="text-xs text-slate-400 font-semibold">Caption & Description</label>
+                <button
+                  type="button"
+                  disabled={isGeneratingCaption}
+                  onClick={handleGenerateAiCaption}
+                  className="inline-flex items-center gap-1 text-[10px] px-2.5 py-0.5 rounded-lg bg-indigo-500/20 hover:bg-indigo-500/30 border border-indigo-500/30 text-indigo-300 transition-all cursor-pointer font-semibold disabled:opacity-50"
+                >
+                  {isGeneratingCaption ? (
+                    <Loader2 className="w-3 h-3 animate-spin" />
+                  ) : (
+                    <Sparkles className="w-3 h-3" />
+                  )}
+                  {isGeneratingCaption ? 'Generating...' : 'AI Generate'}
+                </button>
+              </div>
               <div className="flex flex-wrap gap-1.5">
                 {HASHTAG_PRESETS.map((tag) => (
                   <button

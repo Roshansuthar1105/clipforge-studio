@@ -3,6 +3,7 @@ routers/publish_router.py — FastAPI endpoints for publishing clips and retriev
 """
 
 from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel
 from publisher.models import PublishRequest, BatchPublishRequest
 from publisher.jobs import (
     start_publish_job,
@@ -67,6 +68,23 @@ def get_batch_status(batch_id: str):
     if not status:
         raise HTTPException(status_code=404, detail="Batch publish job not found")
     return status
+
+
+class GenerateCaptionRequest(BaseModel):
+    title: str = ""
+    platform: str = "youtube"
+    context: str = ""
+
+
+@router.post("/generate-caption")
+def generate_caption(req: GenerateCaptionRequest):
+    """Generate platform-specific hook, description, and 5-10 hashtags using Groq LLM."""
+    from services.viral_moment_service import generate_publish_caption_with_ai
+    return generate_publish_caption_with_ai(
+        title=req.title,
+        platform=req.platform,
+        context=req.context,
+    )
 
 
 @router.post("/batch/{batch_id}/retry")
@@ -225,4 +243,21 @@ def get_job_status(job_id: str):
     if not status:
         raise HTTPException(status_code=404, detail="Publish job not found")
     return status
+
+
+class GenerateCaptionRequest(BaseModel):
+    title: str = ""
+    platform: str = "youtube"
+    context: str = ""
+
+
+@router.post("/generate-caption")
+def generate_caption(req: GenerateCaptionRequest):
+    """Generate platform-specific hook, description, and 5-10 hashtags using Groq LLM."""
+    from services.viral_moment_service import generate_publish_caption_with_ai
+    return generate_publish_caption_with_ai(
+        title=req.title,
+        platform=req.platform,
+        context=req.context,
+    )
 

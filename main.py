@@ -251,6 +251,7 @@ class ClipRequest(BaseModel):
 
     # "blur" for cinematic blurred 9:16 background, "black" for classic bars.
     background_style: str = "blur"
+    auto_reframe: bool = True
 
     # When True, generate only the first clip (fast preview / test render).
     is_preview: bool = False
@@ -999,7 +1000,21 @@ def process_job(
                 if clip_start >= end:
                     break
                 clip_duration = min(request.clip_length, end - clip_start)
-                raw_title = _shared_ai_title if _is_title_undefined else _req_title
+                if _is_title_undefined:
+                    _clip_text = ""
+                    if parent_tr and parent_tr.get("segments"):
+                        try:
+                            _cues = slice_transcript_for_clip(parent_tr, float(clip_start), float(clip_start + clip_duration))
+                            _clip_text = " ".join(str(c.get("text", "")).strip() for c in _cues if c.get("text")).strip()
+                        except Exception:
+                            _clip_text = ""
+                    if _clip_text:
+                        from services.viral_moment_service import generate_clip_title_with_ai
+                        raw_title = generate_clip_title_with_ai(_clip_text, fallback_title=_shared_ai_title or "Video Clip")
+                    else:
+                        raw_title = _shared_ai_title or "Video Clip"
+                else:
+                    raw_title = _req_title
             clip_specs.append((index, current_moment, clip_start, clip_duration, raw_title))
 
         actual_count = len(clip_specs)
@@ -1068,7 +1083,7 @@ def process_job(
                 last = nxt
             return (";".join(chains), last)
 
-        def _build_base_916_chain(src_pad: str, out_pad: str, style_mode: str) -> str:
+        def _build_base_916_chain(src_pad: str, out_pad: str, style_mode: str, crop_x_norm: Optional[float] = None) -> str:
             if style_mode == "blur":
                 return (
                     f"[{src_pad}]split=2[{out_pad}_bg][{out_pad}_fg];"
@@ -1078,6 +1093,11 @@ def process_job(
                     f"[{out_pad}_blur][{out_pad}_fgs]overlay=(W-w)/2:(H-h)/2,setsar=1[{out_pad}]"
                 )
             if style_mode == "crop":
+                if crop_x_norm is not None:
+                    return (
+                        f"[{src_pad}]scale=1080:1920:force_original_aspect_ratio=increase,"
+                        f"crop=1080:1920:max(0\\,min(iw-1080\\,iw*{crop_x_norm:.4f}-540)):(ih-1920)/2,setsar=1[{out_pad}]"
+                    )
                 return (
                     f"[{src_pad}]scale=1080:1920:force_original_aspect_ratio=increase,"
                     f"crop=1080:1920,setsar=1[{out_pad}]"
@@ -1221,9 +1241,16 @@ def process_job(
                     ass_temp_path = None
 
             bg_mode = (request.background_style or "blur").lower()
+            crop_x_norm: Optional[float] = None
+            if bg_mode == "crop" and getattr(request, "auto_reframe", True) and source_path:
+                try:
+                    from services.reframe_service import detect_speaker_crop_x
+                    crop_x_norm = detect_speaker_crop_x(source_path, start=clip_start, duration=clip_duration)
+                except Exception:
+                    crop_x_norm = None
 
             if hook_info:
-                parts = [_build_base_916_chain("0:v:0", "h_base", bg_mode)]
+                parts = [_build_base_916_chain("0:v:0", "h_base", bg_mode, crop_x_norm=crop_x_norm)]
                 h_last = "h_base"
                 if hook_info["badge"]:
                     safe_badge = escape_drawtext(hook_info["badge"])
@@ -1235,7 +1262,7 @@ def process_job(
                     )
                     h_last = "h_t"
 
-                parts.append(_build_base_916_chain("1:v:0", "b_base", bg_mode))
+                parts.append(_build_base_916_chain("1:v:0", "b_base", bg_mode, crop_x_norm=crop_x_norm))
                 ov_chain, b_last = _append_overlay_filters(
                     "b_base", title, part, "b_", title_x_expr, part_x_expr,
                     title_y, part_y, title_size, part_size, title_color, part_color, title_box, part_box,
@@ -1276,7 +1303,7 @@ def process_job(
                     c.extend(["-movflags", "+faststart", str(output_path)])
                     return c
             else:
-                parts = [_build_base_916_chain("0:v:0", "base", bg_mode)]
+                parts = [_build_base_916_chain("0:v:0", "base", bg_mode, crop_x_norm=crop_x_norm)]
                 ov_chain, last_pad = _append_overlay_filters(
                     "base", title, part, "", title_x_expr, part_x_expr,
                     title_y, part_y, title_size, part_size, title_color, part_color, title_box, part_box,

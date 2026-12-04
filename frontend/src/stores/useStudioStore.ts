@@ -377,7 +377,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         is_preview: isPreview,
         video_title: s.titleText.trim() || s.metadata?.title || undefined,
         title: s.titleText.trim(),
-        show_title: false,
+        show_title: true,
         show_parts: s.slicingMode === 'parts',
         part_format: 'Part {part}/{total}',
       };
