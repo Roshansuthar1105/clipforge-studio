@@ -563,6 +563,7 @@ def process_job(
         download_folder.mkdir(parents=True, exist_ok=True)
 
         is_ai_viral = (getattr(request, "slicing_mode", "fixed") == "ai_viral") or bool(getattr(request, "moments", None))
+        info: Optional[Dict[str, Any]] = None
 
         if cp_data.get("output_folder") and Path(cp_data["output_folder"]).exists():
             output_folder = Path(cp_data["output_folder"])

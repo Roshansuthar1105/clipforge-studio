@@ -145,6 +145,7 @@ export const useJobsStore = create<JobsState>((set, get) => ({
   startJobPolling: (jobId: string) => {
     get().stopJobPolling();
     get().setActiveJobId(jobId);
+    let lastClipsCompleted = 0;
 
     const poll = async () => {
       try {
@@ -154,6 +155,12 @@ export const useJobsStore = create<JobsState>((set, get) => ({
           stage_msg: job.stage_msg || (job as any).message || '',
         };
         set({ activeJob: normalizedJob });
+
+        const currentClipsCompleted = Number((job as any).clips_completed ?? (job as any).completed_clips ?? 0);
+        if (currentClipsCompleted > lastClipsCompleted) {
+          lastClipsCompleted = currentClipsCompleted;
+          window.dispatchEvent(new CustomEvent('clipforge:refresh-library'));
+        }
 
         if (job.status === 'completed') {
           get().stopJobPolling();

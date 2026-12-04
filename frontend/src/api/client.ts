@@ -385,6 +385,29 @@ export const apiClient = {
     const res = await api.post('/api/viral-moments/detect', payload);
     return res.data;
   },
+  async startViralScan(payload: {
+    url?: string;
+    source_file?: string;
+    max_moments?: number;
+    min_duration?: number;
+    max_duration?: number;
+    force_refresh?: boolean;
+  }): Promise<{ job_id: string; status: string }> {
+    const res = await api.post('/api/viral-moments/detect-async', payload);
+    return res.data;
+  },
+  async getViralScanStatus(jobId: string): Promise<{
+    job_id: string;
+    status: 'queued' | 'running' | 'completed' | 'failed';
+    progress: number;
+    stage: string;
+    message: string;
+    result?: { moments: ViralMoment[]; video_title?: string; source_file?: string; duration?: number };
+    error?: string;
+  }> {
+    const res = await api.get(`/api/viral-moments/detect-status/${encodeURIComponent(jobId)}`);
+    return res.data;
+  },
   async sliceViralMoments(payload: {
     moments: ViralMoment[];
     url?: string;

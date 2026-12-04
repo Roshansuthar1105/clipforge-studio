@@ -51,6 +51,10 @@ interface StudioState {
 
   // AI Viral Moments Options (Opus Clip)
   isScanningViral: boolean;
+  viralScanJobId: string | null;
+  viralScanProgress: number;
+  viralScanStage: string;
+  viralForceRefresh: boolean;
   viralMoments: ViralMoment[];
   viralMaxClips: number;
   viralMinDuration: number;
@@ -95,6 +99,10 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   titleText: '',
 
   isScanningViral: false,
+  viralScanJobId: null,
+  viralScanProgress: 0,
+  viralScanStage: '',
+  viralForceRefresh: false,
   viralMoments: [],
   viralMaxClips: 5,
   viralMinDuration: 30,
@@ -226,24 +234,74 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   setTitleText: (titleText) => set({ titleText }),
 
   scanViralMoments: async () => {
-    const { url, sourceFile, viralMaxClips, viralMinDuration, viralMaxDuration } = get();
+    const { url, sourceFile, viralMaxClips, viralMinDuration, viralMaxDuration, viralForceRefresh } = get();
     if (!url.trim() && !sourceFile) {
       showToast('Please enter a YouTube URL or select a downloaded video first', 'warning');
       return;
     }
-    set({ isScanningViral: true });
+    set({
+      isScanningViral: true,
+      viralScanProgress: 5,
+      viralScanStage: 'Starting viral moment scan...',
+    });
     try {
-      const data = await apiClient.detectViralMoments({
+      const { job_id } = await apiClient.startViralScan({
         url: sourceFile ? undefined : url.trim(),
         source_file: sourceFile || undefined,
         max_moments: viralMaxClips,
         min_duration: viralMinDuration,
         max_duration: viralMaxDuration,
+        force_refresh: viralForceRefresh,
       });
-      set({ viralMoments: data.moments || [], isScanningViral: false });
-      showToast(`Detected ${data.moments?.length || 0} viral moments!`, 'success');
+      set({ viralScanJobId: job_id });
+
+      const pollInterval = window.setInterval(async () => {
+        try {
+          const status = await apiClient.getViralScanStatus(job_id);
+          set({
+            viralScanProgress: status.progress ?? 0,
+            viralScanStage: status.message || 'Analyzing...',
+          });
+
+          if (status.status === 'completed' && status.result) {
+            window.clearInterval(pollInterval);
+            const moments = status.result.moments || [];
+            set({
+              viralMoments: moments,
+              isScanningViral: false,
+              viralScanJobId: null,
+              viralScanProgress: 100,
+              viralScanStage: 'Scan complete',
+            });
+            showToast(`Detected ${moments.length} viral moments!`, 'success');
+          } else if (status.status === 'failed') {
+            window.clearInterval(pollInterval);
+            set({
+              isScanningViral: false,
+              viralScanJobId: null,
+              viralScanProgress: 0,
+              viralScanStage: '',
+            });
+            showToast(status.error || status.message || 'Viral moment detection failed', 'error');
+          }
+        } catch (pollErr: any) {
+          window.clearInterval(pollInterval);
+          set({
+            isScanningViral: false,
+            viralScanJobId: null,
+            viralScanProgress: 0,
+            viralScanStage: '',
+          });
+          showToast(pollErr.response?.data?.detail || 'Lost connection to viral scan job', 'error');
+        }
+      }, 800);
     } catch (err: any) {
-      set({ isScanningViral: false });
+      set({
+        isScanningViral: false,
+        viralScanJobId: null,
+        viralScanProgress: 0,
+        viralScanStage: '',
+      });
       showToast(err.response?.data?.detail || 'Viral moment detection failed', 'error');
     }
   },

@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { useStudioStore } from '@/stores/useStudioStore';
 import { useJobsStore } from '@/stores/useJobsStore';
+import { apiClient, showToast } from '@/api/client';
 import { calculateMaxClipsForRange } from '@/utils/clipUtils';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
@@ -52,8 +53,14 @@ export const StudioView: React.FC = () => {
     titleText,
     setTitleText,
     isScanningViral,
+    viralScanProgress,
+    viralScanStage,
     viralMoments,
     scanViralMoments,
+    viralMaxClips,
+    viralMinDuration,
+    viralMaxDuration,
+    viralForceRefresh,
     viralBurnSubtitles,
     viralIncludeTeaser,
     setViralSetting,
@@ -523,12 +530,67 @@ export const StudioView: React.FC = () => {
               disabled={isScanningViral || !hasSource}
             >
               <Zap data-icon="inline-start" />
-              {isScanningViral ? 'Analyzing Transcript...' : 'Scan Viral Moments'}
+              {isScanningViral ? `Scanning (${viralScanProgress}%)...` : 'Scan Viral Moments'}
             </Button>
           </CardHeader>
 
           <CardContent className="flex flex-col gap-4 p-0">
+            {isScanningViral && (
+              <div className="flex flex-col gap-1.5 rounded-2xl border border-cyan-500/30 bg-cyan-500/5 p-3">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-medium text-cyan-300">{viralScanStage || 'Analyzing transcript...'}</span>
+                  <span className="font-mono font-bold text-cyan-400">{viralScanProgress}%</span>
+                </div>
+                <div className="h-2 w-full overflow-hidden rounded-full bg-slate-800">
+                  <div
+                    className="h-full rounded-full bg-gradient-to-r from-cyan-500 to-blue-500 transition-all duration-300"
+                    style={{ width: `${Math.max(5, viralScanProgress)}%` }}
+                  />
+                </div>
+              </div>
+            )}
+
             <div className="flex flex-wrap items-center gap-4 rounded-2xl border border-border bg-[#0c0e14] p-3 text-xs text-slate-300">
+              <label className="flex items-center gap-2">
+                <span className="text-muted-foreground">Clips:</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={15}
+                  value={viralMaxClips}
+                  onChange={(e) => setViralSetting('viralMaxClips', Math.min(15, Math.max(1, Number(e.target.value) || 1)))}
+                  className="w-14 rounded-lg border border-border bg-slate-900 px-2 py-1 text-center font-mono text-xs text-foreground"
+                />
+              </label>
+              <label className="flex items-center gap-2">
+                <span className="text-muted-foreground">Duration (s):</span>
+                <input
+                  type="number"
+                  min={15}
+                  max={90}
+                  value={viralMinDuration}
+                  onChange={(e) => setViralSetting('viralMinDuration', Math.min(90, Math.max(15, Number(e.target.value) || 25)))}
+                  className="w-14 rounded-lg border border-border bg-slate-900 px-2 py-1 text-center font-mono text-xs text-foreground"
+                />
+                <span className="text-muted-foreground">-</span>
+                <input
+                  type="number"
+                  min={30}
+                  max={180}
+                  value={viralMaxDuration}
+                  onChange={(e) => setViralSetting('viralMaxDuration', Math.min(180, Math.max(30, Number(e.target.value) || 75)))}
+                  className="w-14 rounded-lg border border-border bg-slate-900 px-2 py-1 text-center font-mono text-xs text-foreground"
+                />
+              </label>
+              <label className="flex cursor-pointer items-center gap-2">
+                <input
+                  type="checkbox"
+                  checked={viralForceRefresh}
+                  onChange={(e) => setViralSetting('viralForceRefresh', e.target.checked)}
+                  className="accent-cyan-500"
+                />
+                <span>Force Re-scan</span>
+              </label>
               <label className="flex cursor-pointer items-center gap-2">
                 <input
                   type="checkbox"
@@ -575,6 +637,29 @@ export const StudioView: React.FC = () => {
                         <span>({Math.round(m.duration)}s)</span>
                       </div>
                     </div>
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      className="shrink-0"
+                      onClick={async () => {
+                        try {
+                          const res = await apiClient.sliceViralMoments({
+                            moments: [m],
+                            url: sourceFile ? undefined : url.trim(),
+                            source_file: sourceFile || undefined,
+                            include_teaser_hook: viralIncludeTeaser,
+                            burn_subtitles: viralBurnSubtitles,
+                          });
+                          showToast('Creating viral reel in background...', 'success');
+                          startJobPolling(res.job_id);
+                        } catch {
+                          showToast('Failed to queue viral reel', 'error');
+                        }
+                      }}
+                    >
+                      <Play data-icon="inline-start" className="size-3.5" />
+                      Create Reel
+                    </Button>
                   </div>
                 ))}
               </div>

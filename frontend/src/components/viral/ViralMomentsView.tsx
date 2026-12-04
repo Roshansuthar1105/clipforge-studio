@@ -28,6 +28,12 @@ export const ViralMomentsView: React.FC<ViralMomentsViewProps> = ({
 }) => {
   const [moments, setMoments] = useState<ViralMoment[]>([]);
   const [isScanning, setIsScanning] = useState(false);
+  const [scanProgress, setScanProgress] = useState(0);
+  const [scanStage, setScanStage] = useState('');
+  const [maxClips, setMaxClips] = useState(6);
+  const [minDuration, setMinDuration] = useState(30);
+  const [maxDuration, setMaxDuration] = useState(65);
+  const [forceRefresh, setForceRefresh] = useState(false);
   const [includeTeaser, setIncludeTeaser] = useState(true);
   const [burnSubtitles, setBurnSubtitles] = useState(true);
   const [creatingId, setCreatingId] = useState<number | null>(null);
@@ -35,20 +41,48 @@ export const ViralMomentsView: React.FC<ViralMomentsViewProps> = ({
 
   const handleScan = async () => {
     setIsScanning(true);
+    setScanProgress(5);
+    setScanStage('Starting viral moment scan...');
     try {
-      const res = await apiClient.detectViralMoments({
+      const { job_id } = await apiClient.startViralScan({
         url: sourceUrl,
         source_file: sourceFile,
-        max_moments: 6,
-        min_duration: 30,
-        max_duration: 65,
+        max_moments: maxClips,
+        min_duration: minDuration,
+        max_duration: maxDuration,
+        force_refresh: forceRefresh,
       });
-      setMoments(res.moments || []);
-      showToast(`Detected ${res.moments?.length || 0} viral moments!`, 'success');
+
+      const pollInterval = window.setInterval(async () => {
+        try {
+          const status = await apiClient.getViralScanStatus(job_id);
+          setScanProgress(status.progress ?? 0);
+          setScanStage(status.message || 'Analyzing...');
+
+          if (status.status === 'completed' && status.result) {
+            window.clearInterval(pollInterval);
+            const detected = status.result.moments || [];
+            setMoments(detected);
+            setIsScanning(false);
+            setScanProgress(100);
+            showToast(`Detected ${detected.length} viral moments!`, 'success');
+          } else if (status.status === 'failed') {
+            window.clearInterval(pollInterval);
+            setIsScanning(false);
+            setScanProgress(0);
+            showToast(status.error || status.message || 'Viral moment detection failed', 'error');
+          }
+        } catch (pollErr: any) {
+          window.clearInterval(pollInterval);
+          setIsScanning(false);
+          setScanProgress(0);
+          showToast(pollErr.response?.data?.detail || 'Lost connection to viral scan job', 'error');
+        }
+      }, 800);
     } catch (err: any) {
-      showToast(err.response?.data?.detail || 'Viral moment detection failed', 'error');
-    } finally {
       setIsScanning(false);
+      setScanProgress(0);
+      showToast(err.response?.data?.detail || 'Viral moment detection failed', 'error');
     }
   };
 
