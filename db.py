@@ -50,6 +50,7 @@ def get_db():
         _db.accounts.create_index([("user_id", pymongo.ASCENDING), ("id", pymongo.ASCENDING)])
         _db.jobs.create_index([("user_id", pymongo.ASCENDING), ("created_at", pymongo.DESCENDING)])
         _db.jobs.create_index("id", unique=True)
+        _db.youtube_cookies.create_index("user_id", unique=True)
         return _db
     except Exception as exc:
         logger.warning("MongoDB connection failed (%s); fallback mode enabled.", exc)
@@ -463,4 +464,62 @@ def db_get_clip_metadata(clip_name: str) -> Optional[Dict[str, Any]]:
     if doc:
         doc.pop("_id", None)
     return doc
+
+
+# ------------------------------------------------------------------ #
+# Per-User Encrypted YouTube Cookies Persistence                     #
+# ------------------------------------------------------------------ #
+
+def db_save_user_youtube_cookies(user_id: str, cookie_doc: Dict[str, Any]) -> None:
+    """Persist encrypted YouTube cookies and diagnostics scoped to a user_id."""
+    db = get_db()
+    if db is None or not user_id:
+        return
+    doc = dict(cookie_doc)
+    doc["user_id"] = user_id
+    doc["updated_at"] = doc.get("updated_at") or datetime.datetime.now(datetime.timezone.utc).isoformat()
+    db.youtube_cookies.replace_one({"user_id": user_id}, doc, upsert=True)
+
+
+def db_get_user_youtube_cookies(user_id: str) -> Optional[Dict[str, Any]]:
+    """Retrieve encrypted YouTube cookies record for a specific user_id."""
+    db = get_db()
+    if db is None or not user_id:
+        return None
+    doc = db.youtube_cookies.find_one({"user_id": user_id})
+    if doc:
+        doc.pop("_id", None)
+    return doc
+
+
+def db_update_user_youtube_cookies_test(
+    user_id: str,
+    ok: bool,
+    message: str,
+    tested_at: Optional[str] = None,
+) -> None:
+    """Record the latest live YouTube verification result on a user's cookie document."""
+    db = get_db()
+    if db is None or not user_id:
+        return
+    ts = tested_at or datetime.datetime.now(datetime.timezone.utc).isoformat()
+    db.youtube_cookies.update_one(
+        {"user_id": user_id},
+        {
+            "$set": {
+                "last_tested_at": ts,
+                "last_test_ok": bool(ok),
+                "last_test_message": message,
+            }
+        },
+    )
+
+
+def db_delete_user_youtube_cookies(user_id: str) -> bool:
+    """Delete stored YouTube cookies for a specific user_id."""
+    db = get_db()
+    if db is None or not user_id:
+        return False
+    res = db.youtube_cookies.delete_one({"user_id": user_id})
+    return res.deleted_count > 0
 

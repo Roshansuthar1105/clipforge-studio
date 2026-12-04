@@ -348,3 +348,27 @@ export interface UpdateSchedulePayload {
   }[];
   privacy?: string;
 }
+
+export interface YoutubeCookiesStatus {
+  authenticated_user: boolean;
+  configured: boolean;
+  source: 'user_db' | 'server_env' | 'server_browser' | 'none' | 'error' | string;
+  has_youtube_auth: boolean;
+  cookie_count: number;
+  auth_cookie_names?: string[];
+  earliest_expiry?: string | null;
+  updated_at?: string | null;
+  last_tested_at?: string | null;
+  last_test_ok?: boolean | null;
+  last_test_message?: string | null;
+  fallback_available?: boolean;
+  message: string;
+}
+
+export interface YoutubeCookiesTestResult {
+  valid: boolean;
+  tested_at: string;
+  video_title?: string | null;
+  message: string;
+  status: YoutubeCookiesStatus;
+}

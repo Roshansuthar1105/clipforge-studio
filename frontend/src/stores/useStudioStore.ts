@@ -213,7 +213,12 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       showToast(`Loaded "${meta.title?.slice(0, 40)}..."`, 'info');
     } catch (err: any) {
       set({ isLoadingPreview: false });
-      showToast(err.response?.data?.detail || 'Failed to fetch video details', 'error');
+      const detail = err.response?.data?.detail || 'Failed to fetch video details';
+      if (/bot|sign in|cookies/i.test(detail)) {
+        showToast('YouTube bot check triggered. Open Accounts → Cookies (Bot Bypass) to save your YouTube cookies.', 'warning');
+      } else {
+        showToast(detail, 'error');
+      }
     }
   },
 
@@ -305,7 +310,12 @@ export const useStudioStore = create<StudioState>((set, get) => ({
               viralScanProgress: 0,
               viralScanStage: '',
             });
-            showToast(status.error || status.message || 'Viral moment detection failed', 'error');
+            const errDetail = status.error || status.message || 'Viral moment detection failed';
+            if (/bot|sign in|cookies/i.test(errDetail)) {
+              showToast('YouTube bot check triggered. Update your cookies in Accounts → Cookies (Bot Bypass).', 'warning');
+            } else {
+              showToast(errDetail, 'error');
+            }
           }
         } catch (pollErr: any) {
           window.clearInterval(pollInterval);

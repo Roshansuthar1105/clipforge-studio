@@ -12,3 +12,4 @@ pydantic-settings
 pymongo
 groq
 opencv-python-headless
+cryptography

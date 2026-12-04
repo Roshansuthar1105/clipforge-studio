@@ -13,7 +13,9 @@ import type {
   SubtitleCue,
   SubtitleStyle,
   TextOverlayConfig,
-  ViralMoment
+  ViralMoment,
+  YoutubeCookiesStatus,
+  YoutubeCookiesTestResult,
 } from '../types';
 
 const api = axios.create({
@@ -462,19 +464,28 @@ export const apiClient = {
   // ----------------------------------------------------
   // YOUTUBE COOKIES / BOT BYPASS
   // ----------------------------------------------------
-  async getYoutubeCookiesStatus(): Promise<{
-    configured: boolean;
-    source: string;
-    path?: string;
-    has_youtube_auth: boolean;
-    cookie_count: number;
-    message: string;
-  }> {
+  async getYoutubeCookiesStatus(): Promise<YoutubeCookiesStatus> {
     const res = await api.get('/api/youtube/cookies/status');
     return res.data;
   },
-  async uploadYoutubeCookies(cookies: string): Promise<{ success: boolean; message: string; status: any }> {
-    const res = await api.post('/api/youtube/cookies', { cookies });
+  async uploadYoutubeCookies(
+    cookies: string,
+    verifyLive = false
+  ): Promise<{ success: boolean; message: string; status: YoutubeCookiesStatus; verification?: any }> {
+    const res = await api.post('/api/youtube/cookies', { cookies, verify_live: verifyLive });
+    return res.data;
+  },
+  async testYoutubeCookies(testUrl?: string): Promise<YoutubeCookiesTestResult> {
+    const res = await api.post('/api/youtube/cookies/test', testUrl ? { test_url: testUrl } : {});
+    return res.data;
+  },
+  async deleteYoutubeCookies(): Promise<{
+    success: boolean;
+    deleted: boolean;
+    message: string;
+    status: YoutubeCookiesStatus;
+  }> {
+    const res = await api.delete('/api/youtube/cookies');
     return res.data;
   },
 

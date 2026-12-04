@@ -18,7 +18,8 @@ from fastapi import APIRouter, HTTPException, BackgroundTasks, Header
 from pydantic import BaseModel, Field
 
 import yt_dlp
-from services.ytdlp_utils import get_yt_dlp_options, clean_ytdlp_error
+from routers.auth_router import get_current_user_optional
+from services.ytdlp_utils import yt_dlp_options_context, clean_ytdlp_error
 from services.media_utils import VIDEO_EXTENSIONS, extract_video_id, find_file_in_dir
 from services.viral_moment_service import (
     detect_viral_moments_for_video,
@@ -58,10 +59,110 @@ def _find_source_in_downloads(target_name_or_id: str) -> Optional[Path]:
         return found
     if not DOWNLOAD_DIR.exists():
         return None
+
+
+def _download_youtube_for_viral(
+    url: str,
+    video_id: Optional[str],
+    user_id: Optional[str],
+) -> tuple[Path, str, Optional[str]]:
+    """Download a YouTube source video using user-scoped yt-dlp options."""
+    DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    base_opts = {
+        "format": "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[height<=1080]/best",
+        "merge_output_format": "mp4",
+        "outtmpl": str(DOWNLOAD_DIR / "%(title).80s_%(id)s.%(ext)s"),
+        "noplaylist": True,
+        "restrictfilenames": True,
+        "windowsfilenames": True,
+    }
+    client_candidates = [
+        None,
+        ["android", "ios"],
+        ["web", "mweb"],
+        ["android"],
+        ["ios"],
+        ["tv", "mweb"],
+    ]
+    last_dl_err: Optional[Exception] = None
+    for dl_clients in client_candidates:
+        try:
+            with yt_dlp_options_context(
+                extra_opts=base_opts,
+                player_clients=dl_clients,
+                user_id=user_id,
+            ) as ydl_opts:
+                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                    info = ydl.extract_info(url.strip(), download=True)
+                    video_title = info.get("title", "Video Source")
+                    resolved_id = info.get("id", video_id)
+                    prepared = ydl.prepare_filename(info)
+                    target_video = Path(prepared)
+                    if not target_video.exists():
+                        target_video = target_video.with_suffix(".mp4")
+                    if not target_video.exists() and resolved_id:
+                        target_video = _find_source_in_downloads(resolved_id)
+                    if target_video and target_video.exists():
+                        return target_video, video_title, resolved_id
+        except Exception as dl_err:
+            last_dl_err = dl_err
+            continue
+
+    raise RuntimeError(clean_ytdlp_error(last_dl_err or "Unknown download failure"))
     for f in DOWNLOAD_DIR.glob("**/*.*"):
         if f.is_file() and f.suffix.lower() in VIDEO_EXTENSIONS and target_name_or_id in f.name:
             return f
     return None
+
+
+def _download_youtube_for_viral(
+    url: str,
+    video_id: Optional[str],
+    user_id: Optional[str],
+) -> tuple[Path, str, Optional[str]]:
+    """Download a YouTube source video using user-scoped yt-dlp options."""
+    DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    base_opts = {
+        "format": "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[height<=1080]/best",
+        "merge_output_format": "mp4",
+        "outtmpl": str(DOWNLOAD_DIR / "%(title).80s_%(id)s.%(ext)s"),
+        "noplaylist": True,
+        "restrictfilenames": True,
+        "windowsfilenames": True,
+    }
+    client_candidates = [
+        None,
+        ["android", "ios"],
+        ["web", "mweb"],
+        ["android"],
+        ["ios"],
+        ["tv", "mweb"],
+    ]
+    last_dl_err: Optional[Exception] = None
+    for dl_clients in client_candidates:
+        try:
+            with yt_dlp_options_context(
+                extra_opts=base_opts,
+                player_clients=dl_clients,
+                user_id=user_id,
+            ) as ydl_opts:
+                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                    info = ydl.extract_info(url.strip(), download=True)
+                    video_title = info.get("title", "Video Source")
+                    resolved_id = info.get("id", video_id)
+                    prepared = ydl.prepare_filename(info)
+                    target_video = Path(prepared)
+                    if not target_video.exists():
+                        target_video = target_video.with_suffix(".mp4")
+                    if not target_video.exists() and resolved_id:
+                        target_video = _find_source_in_downloads(resolved_id)
+                    if target_video and target_video.exists():
+                        return target_video, video_title, resolved_id
+        except Exception as dl_err:
+            last_dl_err = dl_err
+            continue
+
+    raise RuntimeError(clean_ytdlp_error(last_dl_err or "Unknown download failure"))
 
 
 def _normalize_viral_headings(moments: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -124,12 +225,17 @@ def get_cached_viral_moments(video_id: str):
 
 
 @router.post("/detect")
-def detect_viral_moments_endpoint(payload: ViralDetectRequest):
+def detect_viral_moments_endpoint(
+    payload: ViralDetectRequest,
+    authorization: Optional[str] = Header(None),
+):
     """
     Detect the top viral moments in a long-form video using Groq Whisper + Llama 3.3 (100% Free).
     - If video is already downloaded or transcribed, analysis takes ~3-5 seconds.
     - If audio needs extraction/transcription, it processes automatically in the background.
     """
+    user = get_current_user_optional(authorization)
+    user_id = user["id"] if user else None
     target_video: Optional[Path] = None
     video_id: Optional[str] = None
     video_title: str = "Video Source"
@@ -153,50 +259,15 @@ def detect_viral_moments_endpoint(payload: ViralDetectRequest):
 
         # If not already downloaded, download it now
         if not target_video or not target_video.exists():
-            DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
-            base_opts = {
-                "format": "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[height<=1080]/best",
-                "merge_output_format": "mp4",
-                "outtmpl": str(DOWNLOAD_DIR / "%(title).80s_%(id)s.%(ext)s"),
-                "noplaylist": True,
-                "restrictfilenames": True,
-                "windowsfilenames": True,
-            }
-            client_candidates = [
-                None,  # default / auto-select
-                ["android", "ios"],
-                ["web", "mweb"],
-                ["android"],
-                ["ios"],
-                ["tv", "mweb"],
-            ]
-            download_success = False
-            last_dl_err = None
-            for dl_clients in client_candidates:
-                try:
-                    ydl_opts = get_yt_dlp_options(extra_opts=base_opts, player_clients=dl_clients)
-                    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                        info = ydl.extract_info(payload.url.strip(), download=True)
-                        video_title = info.get("title", "Video Source")
-                        video_id = info.get("id", video_id)
-                        prepared = ydl.prepare_filename(info)
-                        target_video = Path(prepared)
-                        if not target_video.exists():
-                            target_video = target_video.with_suffix(".mp4")
-                        if not target_video.exists() and video_id:
-                            target_video = _find_source_in_downloads(video_id)
-                        download_success = True
-                        break
-                except Exception as dl_err:
-                    last_dl_err = dl_err
-                    continue
-
-            if not download_success or not target_video or not target_video.exists():
-                err_msg = clean_ytdlp_error(last_dl_err or "Unknown download failure")
+            try:
+                target_video, video_title, video_id = _download_youtube_for_viral(
+                    payload.url, video_id, user_id
+                )
+            except Exception as exc:
                 raise HTTPException(
                     status_code=500,
-                    detail=f"Failed to download source video for analysis: {err_msg}"
-                )
+                    detail=f"Failed to download source video for analysis: {exc}"
+                ) from exc
     else:
         raise HTTPException(
             status_code=400,
@@ -255,7 +326,11 @@ def detect_viral_moments_endpoint(payload: ViralDetectRequest):
             raise HTTPException(status_code=500, detail=f"Viral moment detection failed: {exc}")
 
 
-def _run_viral_scan_job(job_id: str, payload: ViralDetectRequest) -> None:
+def _run_viral_scan_job(
+    job_id: str,
+    payload: ViralDetectRequest,
+    user_id: Optional[str] = None,
+) -> None:
     """Background worker for async viral moment detection with live progress."""
     try:
         _update_scan_job(
@@ -286,38 +361,12 @@ def _run_viral_scan_job(job_id: str, payload: ViralDetectRequest) -> None:
                     stage="downloading",
                     message="Downloading source video...",
                 )
-                DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
-                base_opts = {
-                    "format": "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[height<=1080]/best",
-                    "merge_output_format": "mp4",
-                    "outtmpl": str(DOWNLOAD_DIR / "%(title).80s_%(id)s.%(ext)s"),
-                    "noplaylist": True,
-                    "restrictfilenames": True,
-                    "windowsfilenames": True,
-                }
-                client_candidates = [None, ["android", "ios"], ["web", "mweb"], ["android"], ["ios"], ["tv", "mweb"]]
-                download_success = False
-                last_dl_err = None
-                for dl_clients in client_candidates:
-                    try:
-                        ydl_opts = get_yt_dlp_options(extra_opts=base_opts, player_clients=dl_clients)
-                        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                            info = ydl.extract_info(payload.url.strip(), download=True)
-                            video_title = info.get("title", "Video Source")
-                            video_id = info.get("id", video_id)
-                            prepared = ydl.prepare_filename(info)
-                            target_video = Path(prepared)
-                            if not target_video.exists():
-                                target_video = target_video.with_suffix(".mp4")
-                            if not target_video.exists() and video_id:
-                                target_video = _find_source_in_downloads(video_id)
-                            download_success = True
-                            break
-                    except Exception as dl_err:
-                        last_dl_err = dl_err
-                        continue
-                if not download_success or not target_video or not target_video.exists():
-                    raise RuntimeError(f"Failed to download video: {clean_ytdlp_error(last_dl_err or 'Unknown error')}")
+                try:
+                    target_video, video_title, video_id = _download_youtube_for_viral(
+                        payload.url, video_id, user_id
+                    )
+                except Exception as exc:
+                    raise RuntimeError(f"Failed to download video: {exc}") from exc
         else:
             raise RuntimeError("Must provide either 'url' or 'source_file' to detect viral moments.")
 
@@ -399,13 +448,19 @@ def _run_viral_scan_job(job_id: str, payload: ViralDetectRequest) -> None:
 
 
 @router.post("/detect-async")
-def start_viral_scan_async(payload: ViralDetectRequest, background_tasks: BackgroundTasks):
+def start_viral_scan_async(
+    payload: ViralDetectRequest,
+    background_tasks: BackgroundTasks,
+    authorization: Optional[str] = Header(None),
+):
     """Start viral moment detection in the background and return a job_id for progress polling."""
     if not payload.source_file and not (payload.url and payload.url.strip()):
         raise HTTPException(
             status_code=400,
             detail="Must provide either 'url' or 'source_file' to detect viral moments.",
         )
+    user = get_current_user_optional(authorization)
+    user_id = user["id"] if user else None
     job_id = f"viral_{uuid.uuid4().hex[:10]}"
     with VIRAL_SCAN_LOCK:
         VIRAL_SCAN_JOBS[job_id] = {
@@ -417,7 +472,7 @@ def start_viral_scan_async(payload: ViralDetectRequest, background_tasks: Backgr
             "result": None,
             "error": None,
         }
-    background_tasks.add_task(_run_viral_scan_job, job_id, payload)
+    background_tasks.add_task(_run_viral_scan_job, job_id, payload, user_id)
     return {"job_id": job_id, "status": "queued"}
 
 

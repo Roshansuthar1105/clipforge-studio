@@ -13,6 +13,9 @@ import {
   Cookie,
 } from 'lucide-react';
 import { useAccountsStore } from '@/stores/useAccountsStore';
+import { useAuthStore } from '@/stores/useAuthStore';
+import { apiClient } from '@/api/client';
+import type { YoutubeCookiesStatus } from '@/types';
 import { YouTubeCookiesModal } from '@/components/accounts/YouTubeCookiesModal';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
@@ -68,7 +71,9 @@ export const AccountsView: React.FC<AccountsViewProps> = ({ onOpenGuidePage }) =
     testingAccountId,
   } = useAccountsStore();
 
+  const { user } = useAuthStore();
   const [showCookiesModal, setShowCookiesModal] = useState(false);
+  const [cookiesStatus, setCookiesStatus] = useState<YoutubeCookiesStatus | null>(null);
 
   const handleOpenGuide = (tab: 'instagram' | 'facebook' | 'youtube' = 'instagram') => {
     if (onOpenGuidePage) {
@@ -80,7 +85,11 @@ export const AccountsView: React.FC<AccountsViewProps> = ({ onOpenGuidePage }) =
 
   useEffect(() => {
     loadAccounts();
-  }, [loadAccounts]);
+    apiClient
+      .getYoutubeCookiesStatus()
+      .then((res) => setCookiesStatus(res))
+      .catch(() => setCookiesStatus(null));
+  }, [loadAccounts, user?.id]);
 
   return (
     <div className="flex flex-col gap-6 pb-12 animate-in fade-in">
@@ -141,12 +150,15 @@ export const AccountsView: React.FC<AccountsViewProps> = ({ onOpenGuidePage }) =
           </Button>
 
           <Button
-            variant="warning"
+            variant={cookiesStatus?.has_youtube_auth ? 'success' : 'warning'}
             onClick={() => setShowCookiesModal(true)}
-            title="Configure YouTube cookies to bypass bot checks in deployment"
+            title="Configure encrypted YouTube cookies to bypass bot checks in deployment"
           >
             <Cookie data-icon="inline-start" />
             Cookies (Bot Bypass)
+            {cookiesStatus?.source === 'user_db' && (
+              <span className="size-1.5 rounded-full bg-emerald-400" aria-hidden="true" />
+            )}
           </Button>
 
           <Button
@@ -290,7 +302,11 @@ export const AccountsView: React.FC<AccountsViewProps> = ({ onOpenGuidePage }) =
       )}
 
       {/* YouTube Cookies Modal */}
-      <YouTubeCookiesModal isOpen={showCookiesModal} onClose={() => setShowCookiesModal(false)} />
+      <YouTubeCookiesModal
+        isOpen={showCookiesModal}
+        onClose={() => setShowCookiesModal(false)}
+        onStatusChange={setCookiesStatus}
+      />
     </div>
   );
 };

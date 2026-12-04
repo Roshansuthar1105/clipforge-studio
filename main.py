@@ -84,12 +84,11 @@ from routers.subtitles_router import router as subtitles_router
 from routers.viral_router import router as viral_router
 from routers.schedule_router import router as schedule_router
 from routers.speedtest_router import router as speedtest_router
+from routers.youtube_cookies_router import router as youtube_cookies_router
 from publisher.scheduler import start_scheduler_daemon
 from services.ytdlp_utils import (
-    get_yt_dlp_options,
+    yt_dlp_options_context,
     clean_ytdlp_error,
-    get_cookies_status,
-    save_cookies_text,
     init_cookies_from_env,
 )
 
@@ -177,6 +176,7 @@ app.include_router(subtitles_router, prefix="/api/subtitles")
 app.include_router(viral_router)
 app.include_router(schedule_router)
 app.include_router(speedtest_router)
+app.include_router(youtube_cookies_router)
 
 if FRONTEND_DIST_DIR.exists() and (FRONTEND_DIST_DIR / "assets").exists():
     app.mount(
@@ -531,7 +531,11 @@ def process_job(
     cancel_event: Optional[threading.Event] = None,
     pause_event: Optional[threading.Event] = None,
     resume_checkpoint: Optional[dict] = None,
+    user_id: Optional[str] = None,
 ):
+    if user_id is None:
+        with jobs_lock:
+            user_id = (jobs.get(job_id) or {}).get("user_id")
     source_path = None
     downloaded_by_job = False
     video_id: Optional[str] = None
@@ -724,18 +728,19 @@ def process_job(
 
                 for dl_clients in client_candidates:
                     try:
-                        current_opts = get_yt_dlp_options(
+                        with yt_dlp_options_context(
                             extra_opts=base_dl_opts,
                             player_clients=dl_clients,
-                        )
-                        with yt_dlp.YoutubeDL(current_opts) as downloader:
-                            info = downloader.extract_info(
-                                request.url.strip(),
-                                download=True,
-                            )
-                            prepared_name = downloader.prepare_filename(info)
-                            download_success = True
-                            break
+                            user_id=user_id,
+                        ) as current_opts:
+                            with yt_dlp.YoutubeDL(current_opts) as downloader:
+                                info = downloader.extract_info(
+                                    request.url.strip(),
+                                    download=True,
+                                )
+                                prepared_name = downloader.prepare_filename(info)
+                                download_success = True
+                                break
                     except Exception as dl_err:
                         if isinstance(dl_err, JobPausedError) or (pause_event and pause_event.is_set()):
                             raise JobPausedError("Download paused by user") from dl_err
@@ -1634,29 +1639,6 @@ def health():
     return {"status": "ok"}
 
 
-class CookieUploadRequest(BaseModel):
-    cookies: str
-
-
-@app.get("/api/youtube/cookies/status")
-def youtube_cookies_status_endpoint():
-    """Return status of YouTube cookies authentication for yt-dlp."""
-    return get_cookies_status()
-
-
-@app.post("/api/youtube/cookies")
-def youtube_cookies_upload_endpoint(payload: CookieUploadRequest):
-    """Save raw Netscape cookies text directly to ClipForge storage."""
-    if not payload.cookies.strip():
-        raise HTTPException(status_code=400, detail="Cookies content cannot be empty.")
-    save_cookies_text(payload.cookies)
-    return {
-        "success": True,
-        "message": "YouTube cookies saved successfully.",
-        "status": get_cookies_status()
-    }
-
-
 @app.get("/api/cache-check")
 def cache_check(url: str):
     """
@@ -1691,7 +1673,7 @@ def _resolve_local_download_from_input(raw_url: str) -> Path | None:
 
 
 @app.get("/api/preview")
-def preview_video(url: str):
+def preview_video(url: str, authorization: Optional[str] = Header(None)):
     local_file = _resolve_local_download_from_input(url)
     if local_file:
         info_data = get_download_file_info(local_file.name)
@@ -1709,6 +1691,8 @@ def preview_video(url: str):
         }
 
     check_url(url)
+    user = get_current_user_optional(authorization)
+    user_id = user["id"] if user else None
 
     # Try client chains in order of reliability to avoid bot check challenges
     client_chains = [
@@ -1725,14 +1709,15 @@ def preview_video(url: str):
 
     for clients in client_chains:
         try:
-            ydl_opts = get_yt_dlp_options(
+            with yt_dlp_options_context(
                 extra_opts={"skip_download": True},
                 player_clients=clients,
-            )
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                info = ydl.extract_info(url.strip(), download=False)
-                if info and info.get("title"):
-                    break
+                user_id=user_id,
+            ) as ydl_opts:
+                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                    info = ydl.extract_info(url.strip(), download=False)
+                    if info and info.get("title"):
+                        break
         except Exception as error:
             last_error = error
             continue
