@@ -1,4 +1,5 @@
-fastapi
+fastapi>=0.142.0,<1.0.0
+opentelemetry-api>=1.44.0,<1.46.0
 uvicorn[standard]
 yt-dlp
 Pillow
