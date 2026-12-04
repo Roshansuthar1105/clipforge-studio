@@ -4,11 +4,13 @@ accounts/instagram_oauth.py — Meta Graph API OAuth & Instagram Account helpers
 
 import os
 import datetime
+from pathlib import Path
 from typing import Optional
 import requests
 from dotenv import load_dotenv
 
-load_dotenv()
+ENV_PATH = Path(__file__).resolve().parent.parent / ".env"
+load_dotenv(ENV_PATH)
 
 META_AUTH_URL = "https://www.facebook.com/v19.0/dialog/oauth"
 META_GRAPH_URL = "https://graph.facebook.com/v19.0"
@@ -22,18 +24,18 @@ META_SCOPES = [
 
 
 def get_meta_app_id() -> str:
-    load_dotenv(override=True)
+    load_dotenv(ENV_PATH, override=True)
     return os.getenv("META_APP_ID", "").strip()
 
 
 def get_meta_app_secret() -> str:
-    load_dotenv(override=True)
+    load_dotenv(ENV_PATH, override=True)
     return os.getenv("META_APP_SECRET", "").strip()
 
 
 def get_meta_redirect_uri() -> str:
-    load_dotenv(override=True)
-    return os.getenv("META_REDIRECT_URI", "http://localhost:8000/accounts/instagram/callback").strip()
+    load_dotenv(ENV_PATH, override=True)
+    return os.getenv("META_REDIRECT_URI", "http://localhost:10000/accounts/instagram/callback").strip()
 
 
 def get_instagram_auth_url(state: Optional[str] = None) -> str:

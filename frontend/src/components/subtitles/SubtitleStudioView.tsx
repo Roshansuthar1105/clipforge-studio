@@ -11,7 +11,6 @@ import {
   Layers,
   Sparkles,
   Sliders,
-  Check,
   Clock,
   Eye,
   Subtitles,
@@ -20,13 +19,14 @@ import {
   AlignLeft,
   AlignCenter,
   AlignRight,
-  CheckCircle2,
   FolderOpen,
   X,
   Copy,
+  Loader2,
 } from 'lucide-react';
 import { useSubtitleStore, STYLE_PRESETS } from '../../stores/useSubtitleStore';
 import { apiClient, showToast } from '../../api/client';
+import { cleanHighlightToken, getWordPreviewState, normalizeSubtitleStyle, syncCueWords } from '../../utils/clipUtils';
 
 interface SubtitleStudioViewProps {
   onBack: () => void;
@@ -37,7 +37,6 @@ export const SubtitleStudioView: React.FC<SubtitleStudioViewProps> = ({ onBack }
     clipName,
     clipUrl,
     isGroupMode,
-    folderPath,
     groupClipsCount,
     cues,
     caption,
@@ -75,6 +74,7 @@ export const SubtitleStudioView: React.FC<SubtitleStudioViewProps> = ({ onBack }
     translateToEnglish,
     burnSubtitlesToVideo,
     burnGroupSubtitles,
+    cancelSubtitleJob,
     setOverlayValue,
     setOverlayPreset,
     setOverlayToPlayhead,
@@ -82,11 +82,6 @@ export const SubtitleStudioView: React.FC<SubtitleStudioViewProps> = ({ onBack }
     burnTextOverlay,
     isBurning,
     burnProgress,
-    currentClipProgress,
-    currentClipIndex,
-    totalClips,
-    currentClipName,
-    burnStageMsg,
   } = useSubtitleStore();
 
   const [overlayScope, setOverlayScope] = useState<'current' | 'folder'>('current');
@@ -117,34 +112,15 @@ export const SubtitleStudioView: React.FC<SubtitleStudioViewProps> = ({ onBack }
         .then((data) => {
           if (data && data.cues) {
             const rawStyles: any = data.styles || data.style || {};
-            const curStyle = useSubtitleStore.getState().style;
+            const curState = useSubtitleStore.getState();
             useSubtitleStore.setState({
               cues: data.cues,
-              style: {
-                ...curStyle,
-                ...rawStyles,
-                font_family: rawStyles.font_family || rawStyles.font_name || curStyle.font_family,
-                font_size: typeof rawStyles.font_size === 'number' ? rawStyles.font_size : curStyle.font_size,
-                text_color: rawStyles.text_color || rawStyles.primary_color || curStyle.text_color,
-                primary_color: rawStyles.primary_color || rawStyles.text_color || curStyle.primary_color,
-                highlight_color: rawStyles.highlight_color || curStyle.highlight_color,
-                outline_color: rawStyles.outline_color || curStyle.outline_color,
-                outline_width: typeof rawStyles.outline_width === 'number' ? rawStyles.outline_width : curStyle.outline_width,
-                shadow_depth: typeof rawStyles.shadow_depth === 'number' ? rawStyles.shadow_depth : curStyle.shadow_depth,
-                position_percent: typeof rawStyles.position_percent === 'number'
-                  ? rawStyles.position_percent
-                  : (typeof rawStyles.margin_v === 'number'
-                      ? Math.round((1 - rawStyles.margin_v / 1920) * 100)
-                      : curStyle.position_percent),
-                uppercase: typeof rawStyles.uppercase === 'boolean'
-                  ? rawStyles.uppercase
-                  : (rawStyles.text_transform ? rawStyles.text_transform === 'uppercase' : curStyle.uppercase),
-              },
+              style: normalizeSubtitleStyle(rawStyles, curState.style),
               overlay:
                 data.overlays && data.overlays.length > 0
-                  ? { ...useSubtitleStore.getState().overlay, ...data.overlays[0] }
-                  : useSubtitleStore.getState().overlay,
-              clipUrl: data.clean_url || useSubtitleStore.getState().clipUrl,
+                  ? { ...curState.overlay, ...data.overlays[0] }
+                  : curState.overlay,
+              clipUrl: data.clean_url || curState.clipUrl,
             });
           }
         })
@@ -160,6 +136,20 @@ export const SubtitleStudioView: React.FC<SubtitleStudioViewProps> = ({ onBack }
       }
     }
   };
+
+  // 60fps word-by-word highlight sync during playback (HTML5 onTimeUpdate is only ~4Hz)
+  useEffect(() => {
+    if (!isPlaying) return;
+    let rafId = 0;
+    const tick = () => {
+      if (videoRef.current) {
+        setCurrentTime(videoRef.current.currentTime);
+      }
+      rafId = requestAnimationFrame(tick);
+    };
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, [isPlaying, setCurrentTime]);
 
   const handleSeek = (newTime: number) => {
     if (videoRef.current) {
@@ -242,27 +232,42 @@ export const SubtitleStudioView: React.FC<SubtitleStudioViewProps> = ({ onBack }
           </div>
         </div>
 
-        {/* Burn Actions */}
+        {/* Burn Actions (non-blocking background execution) */}
         <div className="flex items-center gap-2.5 self-end md:self-center">
+          {isBurning && (
+            <button
+              type="button"
+              className="px-3 py-2 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-rose-300 text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5"
+              onClick={() => cancelSubtitleJob()}
+              title="Cancel background subtitle burn"
+            >
+              <X className="w-3.5 h-3.5" />
+              <span>Cancel</span>
+            </button>
+          )}
           {isGroupMode ? (
             <button
               type="button"
-              className="px-5 py-2.5 rounded-xl bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-500 hover:to-indigo-500 text-white text-xs font-bold shadow-lg shadow-purple-500/25 transition-all cursor-pointer flex items-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
+              className="px-5 py-2.5 rounded-xl bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-500 hover:to-indigo-500 text-white text-xs font-bold shadow-lg shadow-purple-500/25 transition-all cursor-pointer flex items-center gap-2 disabled:opacity-60 disabled:cursor-not-allowed"
               onClick={() => burnGroupSubtitles()}
               disabled={isBurning || !clipName}
             >
-              <Layers className="w-4 h-4" />
-              <span>Mount All in Group ({groupClipsCount})</span>
+              {isBurning ? <Loader2 className="w-4 h-4 animate-spin" /> : <Layers className="w-4 h-4" />}
+              <span>
+                {isBurning ? `Rendering in Background (${burnProgress}%)...` : `Mount All in Group (${groupClipsCount})`}
+              </span>
             </button>
           ) : (
             <button
               type="button"
-              className="px-5 py-2.5 rounded-xl bg-gradient-to-r from-pink-600 to-rose-600 hover:from-pink-500 hover:to-rose-500 text-white text-xs font-bold shadow-lg shadow-pink-500/25 transition-all cursor-pointer flex items-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
+              className="px-5 py-2.5 rounded-xl bg-gradient-to-r from-pink-600 to-rose-600 hover:from-pink-500 hover:to-rose-500 text-white text-xs font-bold shadow-lg shadow-pink-500/25 transition-all cursor-pointer flex items-center gap-2 disabled:opacity-60 disabled:cursor-not-allowed"
               onClick={() => burnSubtitlesToVideo()}
               disabled={isBurning || !clipName}
             >
-              <Flame className="w-4 h-4" />
-              <span>Burn Subtitles to Video</span>
+              {isBurning ? <Loader2 className="w-4 h-4 animate-spin" /> : <Flame className="w-4 h-4" />}
+              <span>
+                {isBurning ? `Burning in Background (${burnProgress}%)...` : 'Burn Subtitles to Video'}
+              </span>
             </button>
           )}
         </div>
@@ -320,6 +325,8 @@ export const SubtitleStudioView: React.FC<SubtitleStudioViewProps> = ({ onBack }
               playsInline
               preload="metadata"
               onTimeUpdate={handleTimeUpdate}
+              onPlay={() => setIsPlaying(true)}
+              onPause={() => setIsPlaying(false)}
               onEnded={() => setIsPlaying(false)}
               className="w-full h-full object-cover"
             />
@@ -357,7 +364,7 @@ export const SubtitleStudioView: React.FC<SubtitleStudioViewProps> = ({ onBack }
                       : 'inline-block px-1'
                   }`}
                   style={{
-                    fontFamily: overlay.font_family || 'Arial Black',
+                    fontFamily: overlay.font_family || 'Outfit',
                     fontSize: `${Math.round(overlay.font_size * previewScale)}px`,
                     color: overlay.text_color,
                     textTransform: overlay.text_transform === 'uppercase' ? 'uppercase' : 'none',
@@ -395,34 +402,41 @@ export const SubtitleStudioView: React.FC<SubtitleStudioViewProps> = ({ onBack }
                 <div
                   className="inline-block px-3 py-1.5 rounded font-black tracking-wide leading-tight"
                   style={{
-                    fontFamily: style.font_family || 'Arial Black',
+                    fontFamily: style.font_family || 'Verdana',
                     fontSize: `${Math.round(style.font_size * previewScale)}px`,
                     color: style.text_color,
                     textTransform: style.uppercase ? 'uppercase' : 'none',
                     paintOrder: 'stroke fill',
                     WebkitTextStroke:
                       style.outline_width > 0
-                        ? `${Math.max(0.3, style.outline_width * previewScale)}px ${style.outline_color}`
+                        ? `${Math.max(0.6, style.outline_width * previewScale * 1.35)}px ${style.outline_color}`
                         : 'none',
-                    textShadow: `${Math.max(0.5, 1.0 * previewScale).toFixed(1)}px ${Math.max(0.5, 1.5 * previewScale).toFixed(1)}px 1px rgba(0,0,0,0.9)`,
+                    textShadow: `${Math.max(0.8, 1.4 * previewScale).toFixed(1)}px ${Math.max(0.8, 1.8 * previewScale).toFixed(1)}px 2px rgba(0,0,0,0.92)`,
                   }}
                 >
                   {activeCue.words && activeCue.words.length > 0 ? (
                     activeCue.words.map((w, wIdx) => {
-                      const isWordActive = currentTime >= w.start && currentTime <= w.end;
-                      const isHighlighted = w.is_highlighted || isWordActive;
+                      const { isHighlighted, isSpokenActive } = getWordPreviewState(w, currentTime, style);
+                      const cleanWord = cleanHighlightToken(w.word).word;
+                      const hlStyle = style.highlight_style || 'pop';
+                      const isPop = hlStyle === 'pop' && isSpokenActive;
+                      const isPill = hlStyle === 'pill' && isSpokenActive;
 
                       return (
                         <span
                           key={wIdx}
                           style={{
                             color: isHighlighted ? style.highlight_color : style.text_color,
+                            backgroundColor: isPill ? 'rgba(0,0,0,0.72)' : 'transparent',
+                            borderRadius: isPill ? '6px' : undefined,
+                            padding: isPill ? '0 4px' : undefined,
+                            transform: isPop ? 'scale(1.08)' : 'scale(1)',
                             marginRight: '5px',
                             display: 'inline-block',
-                            transition: 'color 0.05s ease',
+                            transition: 'color 0.04s linear, transform 0.08s ease-out',
                           }}
                         >
-                          {w.word}
+                          {cleanWord}
                         </span>
                       );
                     })
@@ -578,6 +592,135 @@ export const SubtitleStudioView: React.FC<SubtitleStudioViewProps> = ({ onBack }
                   step="1"
                   value={style.words_per_screen}
                   onChange={(e) => rechunkWordsPerScreen(+e.target.value)}
+                  className="w-full accent-indigo-500 cursor-pointer"
+                />
+              </div>
+            </div>
+
+            {/* Highlight Mode, Case & Colors */}
+            <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 pt-1">
+              <div className="sm:col-span-2 p-2.5 rounded-2xl bg-slate-950/50 border border-white/5 flex items-center justify-between gap-2">
+                <span className="text-[11px] text-slate-400 font-semibold whitespace-nowrap">Highlight</span>
+                <div className="flex items-center gap-1">
+                  {(
+                    [
+                      ['active_word', 'Voice + Manual'],
+                      ['static', 'Manual Only'],
+                      ['disabled', 'Plain'],
+                    ] as const
+                  ).map(([modeKey, label]) => {
+                    const isActive = (style.highlight_mode || 'active_word') === modeKey;
+                    return (
+                      <button
+                        key={modeKey}
+                        type="button"
+                        onClick={() => setStyleValue('highlight_mode', modeKey)}
+                        className={`px-2 py-1 rounded-lg text-[10px] font-bold transition-all cursor-pointer ${
+                          isActive
+                            ? 'bg-indigo-600 text-white shadow-sm'
+                            : 'bg-white/5 text-slate-400 hover:text-white'
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setStyleValue('uppercase', !style.uppercase)}
+                className={`p-2.5 rounded-2xl border text-xs font-bold transition-all cursor-pointer flex items-center justify-between ${
+                  style.uppercase
+                    ? 'bg-indigo-600/15 border-indigo-500/40 text-indigo-200'
+                    : 'bg-slate-950/50 border-white/5 text-slate-400 hover:text-white'
+                }`}
+              >
+                <span>ALL CAPS</span>
+                <span className="font-mono text-[10px]">{style.uppercase ? 'ON' : 'OFF'}</span>
+              </button>
+
+              <div className="p-2.5 rounded-2xl bg-slate-950/50 border border-white/5 flex items-center justify-between gap-2">
+                <label className="flex items-center gap-1.5 text-[11px] text-slate-400 cursor-pointer">
+                  <span>Text</span>
+                  <input
+                    type="color"
+                    value={style.text_color}
+                    onChange={(e) => setStyleValue('text_color', e.target.value)}
+                    className="w-6 h-6 rounded border border-white/10 bg-transparent cursor-pointer"
+                  />
+                </label>
+                <label className="flex items-center gap-1.5 text-[11px] text-slate-400 cursor-pointer">
+                  <span>Glow</span>
+                  <input
+                    type="color"
+                    value={style.highlight_color}
+                    onChange={(e) => setStyleValue('highlight_color', e.target.value)}
+                    className="w-6 h-6 rounded border border-white/10 bg-transparent cursor-pointer"
+                  />
+                </label>
+              </div>
+            </div>
+
+            {/* Word Highlight Animation Effect, Font Family & Outline Thickness */}
+            <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
+              <div className="sm:col-span-2 p-2.5 rounded-2xl bg-slate-950/50 border border-white/5 flex items-center justify-between gap-2">
+                <span className="text-[11px] text-slate-400 font-semibold whitespace-nowrap">Effect</span>
+                <div className="flex items-center gap-1">
+                  {(
+                    [
+                      ['pop', 'Pop + Glow'],
+                      ['color', 'Glow Only'],
+                      ['pill', 'Pill Box'],
+                    ] as const
+                  ).map(([effKey, label]) => {
+                    const isActive = (style.highlight_style || 'pop') === effKey;
+                    return (
+                      <button
+                        key={effKey}
+                        type="button"
+                        onClick={() => setStyleValue('highlight_style', effKey)}
+                        className={`px-2 py-1 rounded-lg text-[10px] font-bold transition-all cursor-pointer ${
+                          isActive
+                            ? 'bg-amber-500 text-black shadow-sm'
+                            : 'bg-white/5 text-slate-400 hover:text-white'
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="p-2.5 rounded-2xl bg-slate-950/50 border border-white/5 flex items-center justify-between gap-2">
+                <span className="text-[11px] text-slate-400 font-semibold">Font</span>
+                <select
+                  value={style.font_family}
+                  onChange={(e) => setStyleValue('font_family', e.target.value)}
+                  className="bg-slate-900 border border-white/10 rounded-lg px-2 py-1 text-[11px] text-white outline-none cursor-pointer"
+                >
+                  {['Arial Black', 'Impact', 'Segoe UI', 'Verdana', 'Georgia', 'Arial'].map((fontOpt) => (
+                    <option key={fontOpt} value={fontOpt}>
+                      {fontOpt}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="p-2.5 rounded-2xl bg-slate-950/50 border border-white/5">
+                <div className="flex items-center justify-between text-[11px] text-slate-400 font-semibold mb-1">
+                  <span>Outline</span>
+                  <strong className="text-white font-mono">{style.outline_width}</strong>
+                </div>
+                <input
+                  type="range"
+                  min="0"
+                  max="8"
+                  step="0.5"
+                  value={style.outline_width}
+                  onChange={(e) => setStyleValue('outline_width', +e.target.value)}
                   className="w-full accent-indigo-500 cursor-pointer"
                 />
               </div>
@@ -757,6 +900,14 @@ export const SubtitleStudioView: React.FC<SubtitleStudioViewProps> = ({ onBack }
                       <div className="flex items-center gap-2">
                         <button
                           type="button"
+                          className="p-1.5 rounded-lg bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-500/30 text-indigo-300 transition-colors cursor-pointer"
+                          onClick={() => handleSeek(cue.start)}
+                          title="Jump preview to this cue"
+                        >
+                          <Play className="w-3 h-3 fill-current" />
+                        </button>
+                        <button
+                          type="button"
                           className="px-2.5 py-1 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-[10px] font-semibold text-slate-300 transition-all cursor-pointer"
                           onClick={() => toggleCueHighlightAll(idx)}
                         >
@@ -779,23 +930,29 @@ export const SubtitleStudioView: React.FC<SubtitleStudioViewProps> = ({ onBack }
                       onChange={(e) => updateCueText(idx, e.target.value)}
                     />
 
-                    {cue.words && cue.words.length > 0 && (
-                      <div className="flex flex-wrap gap-1.5 mt-2 pt-2 border-t border-white/5">
-                        {cue.words.map((w, wIdx) => (
-                          <span
-                            key={wIdx}
-                            className={`px-2.5 py-0.5 rounded-lg text-[10px] font-bold cursor-pointer transition-all ${
-                              w.is_highlighted
-                                ? 'bg-amber-400 text-black shadow-md shadow-amber-400/20'
-                                : 'bg-white/5 border border-white/10 text-slate-300 hover:border-white/30'
-                            }`}
-                            onClick={() => toggleWordHighlight(idx, wIdx)}
-                          >
-                            {w.word}
-                          </span>
-                        ))}
-                      </div>
-                    )}
+                    {(() => {
+                      const wordPills =
+                        cue.words && cue.words.length > 0
+                          ? cue.words
+                          : syncCueWords(cue.text, cue.start, cue.end);
+                      return wordPills.length > 0 ? (
+                        <div className="flex flex-wrap gap-1.5 mt-2 pt-2 border-t border-white/5">
+                          {wordPills.map((w, wIdx) => (
+                            <span
+                              key={wIdx}
+                              className={`px-2.5 py-0.5 rounded-lg text-[10px] font-bold cursor-pointer transition-all ${
+                                w.is_highlighted
+                                  ? 'bg-amber-400 text-black shadow-md shadow-amber-400/20'
+                                  : 'bg-white/5 border border-white/10 text-slate-300 hover:border-white/30'
+                              }`}
+                              onClick={() => toggleWordHighlight(idx, wIdx)}
+                            >
+                              {cleanHighlightToken(w.word).word}
+                            </span>
+                          ))}
+                        </div>
+                      ) : null;
+                    })()}
                   </div>
                 ))}
               </div>
@@ -1273,55 +1430,6 @@ export const SubtitleStudioView: React.FC<SubtitleStudioViewProps> = ({ onBack }
                 <Flame className="w-4 h-4" />
                 <span>Confirm & Mount</span>
               </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Burn Progress Full-Screen Overlay */}
-      {isBurning && (
-        <div className="fixed inset-0 bg-slate-950/90 backdrop-blur-xl flex flex-col items-center justify-center p-6 text-center z-50 animate-in fade-in">
-          <div className="w-16 h-16 rounded-3xl bg-rose-500/15 border border-rose-500/30 flex items-center justify-center text-rose-400 mb-4 animate-bounce">
-            <Flame className="w-8 h-8" />
-          </div>
-          <h3 className="text-base font-bold text-white mb-1">
-            {totalClips > 1
-              ? `Mounting Subtitles (Reel ${currentClipIndex} of ${totalClips})`
-              : 'Burning Subtitles into 9:16 Video'}
-          </h3>
-          <p className="text-xs text-slate-300 max-w-md mb-5 font-mono truncate" title={burnStageMsg}>
-            {burnStageMsg}
-          </p>
-
-          <div className="w-80 max-w-full space-y-3">
-            {totalClips > 1 && (
-              <div>
-                <div className="flex justify-between text-xs font-mono text-rose-300 mb-1">
-                  <span className="truncate max-w-[200px]">
-                    {currentClipName || `Reel ${currentClipIndex}`}
-                  </span>
-                  <span className="font-bold">{currentClipProgress}%</span>
-                </div>
-                <div className="w-full h-2 rounded-full bg-slate-800 overflow-hidden border border-white/10">
-                  <div
-                    className="h-full rounded-full bg-rose-500 transition-all duration-300"
-                    style={{ width: `${Math.min(100, Math.max(5, currentClipProgress))}%` }}
-                  />
-                </div>
-              </div>
-            )}
-
-            <div>
-              <div className="flex justify-between text-xs font-mono text-slate-300 mb-1">
-                <span>{totalClips > 1 ? 'Overall Folder Progress' : 'Rendering Progress'}</span>
-                <span className="font-bold">{burnProgress}%</span>
-              </div>
-              <div className="w-full h-2.5 rounded-full bg-slate-800 overflow-hidden p-0.5 border border-white/10">
-                <div
-                  className="h-full rounded-full bg-gradient-to-r from-rose-500 via-purple-500 to-indigo-500 transition-all duration-300"
-                  style={{ width: `${Math.min(100, Math.max(5, burnProgress))}%` }}
-                />
-              </div>
             </div>
           </div>
         </div>

@@ -3,6 +3,7 @@ accounts/manager.py — High-level account lifecycle, CRUD, and status checks.
 """
 
 import os
+import time
 import uuid
 import datetime
 from typing import Optional
@@ -31,17 +32,30 @@ from accounts.instagram_oauth import (
 )
 
 
+_last_env_sync_ts: dict[str, float] = {}
+_ENV_SYNC_TTL_SECONDS = 300.0
+
+
 def sync_accounts_from_env(auto: bool = False, user_id: Optional[str] = None) -> list[dict]:
     """
     Sync Facebook Page and Instagram accounts defined in .env into local storage.
     Uses META_PAGE_ACCESS_TOKEN, FACEBOOK_PAGE_ID, and INSTAGRAM_ACCOUNT_ID.
     Fetches real account aliases and avatars from Meta Graph API when possible.
+    Auto-syncs are throttled to once every 5 minutes per user scope to keep GET /accounts fast.
     """
+    scope_key = user_id or "global"
+    now_ts = time.monotonic()
+    if auto and (now_ts - _last_env_sync_ts.get(scope_key, 0.0) < _ENV_SYNC_TTL_SECONDS):
+        return []
+
     load_dotenv(override=True)
     page_token = os.getenv("META_PAGE_ACCESS_TOKEN", "").strip()
     fb_page_id = os.getenv("FACEBOOK_PAGE_ID", "").strip()
     ig_account_id = os.getenv("INSTAGRAM_ACCOUNT_ID", "").strip()
     api_version = os.getenv("META_API_VERSION", "v22.0").strip()
+
+    if auto:
+        _last_env_sync_ts[scope_key] = now_ts
 
     if not page_token:
         return []

@@ -4,6 +4,7 @@ accounts/youtube_oauth.py — Google OAuth 2.0 flow for YouTube Data API v3.
 
 import os
 import datetime
+from pathlib import Path
 from typing import Optional
 import requests
 from google.oauth2.credentials import Credentials
@@ -11,7 +12,8 @@ from google.auth.transport.requests import Request
 from googleapiclient.discovery import build
 from dotenv import load_dotenv
 
-load_dotenv()
+ENV_PATH = Path(__file__).resolve().parent.parent / ".env"
+load_dotenv(ENV_PATH)
 
 YOUTUBE_SCOPES = [
     "https://www.googleapis.com/auth/youtube.upload",
@@ -24,18 +26,18 @@ GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
 
 
 def get_google_client_id() -> str:
-    load_dotenv(override=True)
+    load_dotenv(ENV_PATH, override=True)
     return os.getenv("GOOGLE_CLIENT_ID", "").strip()
 
 
 def get_google_client_secret() -> str:
-    load_dotenv(override=True)
+    load_dotenv(ENV_PATH, override=True)
     return os.getenv("GOOGLE_CLIENT_SECRET", "").strip()
 
 
 def get_google_redirect_uri() -> str:
-    load_dotenv(override=True)
-    return os.getenv("GOOGLE_REDIRECT_URI", "http://localhost:8000/accounts/youtube/callback").strip()
+    load_dotenv(ENV_PATH, override=True)
+    return os.getenv("GOOGLE_REDIRECT_URI", "http://localhost:10000/accounts/youtube/callback").strip()
 
 
 def get_youtube_auth_url(state: Optional[str] = None) -> str:

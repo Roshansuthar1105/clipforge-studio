@@ -1,4 +1,4 @@
-import React, { useEffect } from 'react';
+import React, { useEffect, useMemo } from 'react';
 import {
   Film,
   Folder,
@@ -13,15 +13,28 @@ import {
   HardDrive,
   Sparkles,
   Scissors,
-  Layers,
   CheckSquare,
   Square,
   Search,
-  ExternalLink,
   Clock,
   Check,
 } from 'lucide-react';
-import { useLibraryStore } from '../../stores/useLibraryStore';
+import { useLibraryStore } from '@/stores/useLibraryStore';
+import { sortClipsByPart } from '@/utils/clipUtils';
+import { Button } from '@/components/ui/button';
+import { Badge } from '@/components/ui/badge';
+import { Card } from '@/components/ui/card';
+import { Input } from '@/components/ui/input';
+import { Separator } from '@/components/ui/separator';
+import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import {
+  Empty,
+  EmptyHeader,
+  EmptyMedia,
+  EmptyTitle,
+  EmptyDescription,
+} from '@/components/ui/empty';
+import { cn } from '@/lib/utils';
 
 interface LibraryViewProps {
   onOpenPhonePlayer: (url: string, name: string) => void;
@@ -67,104 +80,91 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
     const handleRefresh = () => loadLibraryData();
     window.addEventListener('clipforge:refresh-library', handleRefresh);
     return () => window.removeEventListener('clipforge:refresh-library', handleRefresh);
-  }, []);
+  }, [loadLibraryData]);
 
-  const selectedClipsArray = clips
-    .filter((c) => selectedClips.has(c.id || c.name))
-    .sort((a, b) => {
-      const numA = typeof a.part_number === 'number' ? a.part_number : 999999;
-      const numB = typeof b.part_number === 'number' ? b.part_number : 999999;
-      if (numA !== numB) return numA - numB;
-      return a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
-    });
+  const selectedClipsArray = useMemo(
+    () => sortClipsByPart(clips.filter((c) => selectedClips.has(c.id || c.name))),
+    [clips, selectedClips]
+  );
 
-  // Filter groups or downloads based on search query
-  const filteredGroups = groupedClips
-    .map((g) => ({
-      ...g,
-      clips: g.clips.filter((c) =>
-        searchQuery ? c.name.toLowerCase().includes(searchQuery.toLowerCase()) : true
-      ),
-    }))
-    .filter((g) => g.clips.length > 0 || !searchQuery);
+  const normalizedQuery = searchQuery.trim().toLowerCase();
 
-  const filteredDownloads = downloads.filter((d) => {
-    const title = d.title || d.clean_title || d.filename || d.name || '';
-    return searchQuery ? title.toLowerCase().includes(searchQuery.toLowerCase()) : true;
-  });
+  const filteredGroups = useMemo(
+    () =>
+      groupedClips
+        .map((g) => ({
+          ...g,
+          clips: g.clips.filter((c) =>
+            normalizedQuery ? c.name.toLowerCase().includes(normalizedQuery) : true
+          ),
+        }))
+        .filter((g) => g.clips.length > 0 || !normalizedQuery),
+    [groupedClips, normalizedQuery]
+  );
+
+  const filteredDownloads = useMemo(
+    () =>
+      downloads.filter((d) => {
+        const title = d.title || d.clean_title || d.filename || d.name || '';
+        return normalizedQuery ? title.toLowerCase().includes(normalizedQuery) : true;
+      }),
+    [downloads, normalizedQuery]
+  );
+
+  const diskMb =
+    typeof storageMetrics?.total_mb === 'number'
+      ? `${storageMetrics.total_mb} MB`
+      : typeof (storageMetrics as any)?.total_storage_mb === 'number'
+      ? `${(storageMetrics as any).total_storage_mb} MB`
+      : '0 MB';
 
   return (
-    <div className="space-y-6 animate-in fade-in pb-12">
+    <div className="flex flex-col gap-6 pb-12 animate-in fade-in">
       {/* Top Header & Storage Bar */}
-      <div className="flex flex-col lg:flex-row items-stretch lg:items-center justify-between gap-4">
-        {/* Sub-Tabs Switcher */}
-        <div className="inline-flex p-1.5 rounded-2xl bg-slate-900/80 border border-white/10 shadow-inner backdrop-blur-md self-start">
-          <button
-            type="button"
-            className={`px-5 py-2.5 rounded-xl text-xs font-bold transition-all flex items-center gap-2 cursor-pointer ${
-              activeTab === 'clips'
-                ? 'bg-gradient-to-r from-indigo-600 to-purple-600 text-white shadow-lg shadow-indigo-500/25'
-                : 'text-slate-400 hover:text-white hover:bg-white/5'
-            }`}
-            onClick={() => setActiveTab('clips')}
-          >
-            <Film className="w-4 h-4" />
-            <span>Rendered 9:16 Clips</span>
-            <span className="px-2 py-0.5 rounded-full text-[10px] bg-white/20 font-mono font-bold">
-              {clips.length}
-            </span>
-          </button>
-
-          <button
-            type="button"
-            className={`px-5 py-2.5 rounded-xl text-xs font-bold transition-all flex items-center gap-2 cursor-pointer ${
-              activeTab === 'downloads'
-                ? 'bg-gradient-to-r from-indigo-600 to-purple-600 text-white shadow-lg shadow-indigo-500/25'
-                : 'text-slate-400 hover:text-white hover:bg-white/5'
-            }`}
-            onClick={() => setActiveTab('downloads')}
-          >
-            <Download className="w-4 h-4" />
-            <span>Source Downloads</span>
-            <span className="px-2 py-0.5 rounded-full text-[10px] bg-white/20 font-mono font-bold">
-              {downloads.length}
-            </span>
-          </button>
-        </div>
+      <div className="flex flex-col items-stretch justify-between gap-4 lg:flex-row lg:items-center">
+        <Tabs value={activeTab} onValueChange={(v) => setActiveTab(v as 'clips' | 'downloads')}>
+          <TabsList>
+            <TabsTrigger value="clips">
+              <Film className="size-4" />
+              <span>Rendered 9:16 Clips</span>
+              <span className="rounded-full bg-white/20 px-2 py-0.5 font-mono text-[10px] font-bold">
+                {clips.length}
+              </span>
+            </TabsTrigger>
+            <TabsTrigger value="downloads">
+              <Download className="size-4" />
+              <span>Source Downloads</span>
+              <span className="rounded-full bg-white/20 px-2 py-0.5 font-mono text-[10px] font-bold">
+                {downloads.length}
+              </span>
+            </TabsTrigger>
+          </TabsList>
+        </Tabs>
 
         {/* Search & Storage Controls */}
         <div className="flex flex-wrap items-center gap-3">
-          {/* Search Box */}
           <div className="relative flex-1 sm:w-64">
-            <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none z-10" />
-            <input
+            <Search className="pointer-events-none absolute left-3.5 top-1/2 z-10 size-4 -translate-y-1/2 text-muted-foreground" />
+            <Input
               type="text"
               placeholder="Search reels or titles..."
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              className="glass-input !pl-10 !pr-4 !py-2 text-xs w-full"
+              className="pl-10 pr-4"
             />
           </div>
 
-          {/* Disk Space Management Toolbar */}
-          <div className="flex items-center gap-3 px-3.5 py-2 rounded-2xl bg-slate-900/80 border border-white/10 text-xs text-slate-300 backdrop-blur-md shadow-sm">
+          <div className="flex items-center gap-3 rounded-2xl border border-border bg-card px-3.5 py-2 text-xs text-slate-300 shadow-sm backdrop-blur-md">
             <div className="flex items-center gap-2">
-              <HardDrive className="w-4 h-4 text-indigo-400" />
+              <HardDrive className="size-4 text-blue-400" />
               <span>
-                Disk:{' '}
-                <strong className="font-mono text-white">
-                  {typeof storageMetrics?.total_mb === 'number'
-                    ? `${storageMetrics.total_mb} MB`
-                    : typeof (storageMetrics as any)?.total_storage_mb === 'number'
-                    ? `${(storageMetrics as any).total_storage_mb} MB`
-                    : '0 MB'}
-                </strong>
+                Disk: <strong className="font-mono text-foreground">{diskMb}</strong>
               </span>
             </div>
-            <div className="h-4 w-px bg-white/10" />
+            <Separator orientation="vertical" className="h-4" />
             <button
               type="button"
-              className="text-slate-400 hover:text-rose-400 text-[11px] font-semibold transition-colors cursor-pointer"
+              className="cursor-pointer text-[11px] font-semibold text-muted-foreground transition-colors hover:text-rose-400"
               onClick={() => cleanMediaStorage('downloads')}
               title="Delete all cached downloaded source videos"
             >
@@ -173,7 +173,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
             <span className="text-white/20">•</span>
             <button
               type="button"
-              className="text-slate-400 hover:text-rose-400 text-[11px] font-semibold transition-colors cursor-pointer"
+              className="cursor-pointer text-[11px] font-semibold text-muted-foreground transition-colors hover:text-rose-400"
               onClick={() => cleanMediaStorage('clips')}
               title="Delete all rendered clips"
             >
@@ -184,35 +184,26 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
       </div>
 
       {activeTab === 'clips' ? (
-        /* Rendered Clips View */
-        <div className="space-y-6">
+        <div className="flex flex-col gap-6">
           {/* Controls Bar */}
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-2">
-              <button
-                type="button"
-                className="px-3 py-1.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-semibold text-slate-300 transition-all cursor-pointer"
-                onClick={() => expandAllFolders(true)}
-              >
+              <Button variant="secondary" size="sm" onClick={() => expandAllFolders(true)}>
                 Expand Folders
-              </button>
-              <button
-                type="button"
-                className="px-3 py-1.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-semibold text-slate-300 transition-all cursor-pointer"
-                onClick={() => expandAllFolders(false)}
-              >
+              </Button>
+              <Button variant="secondary" size="sm" onClick={() => expandAllFolders(false)}>
                 Collapse Folders
-              </button>
+              </Button>
             </div>
 
             {selectedClips.size > 0 && (
-              <div className="flex items-center gap-3 px-4 py-2 rounded-2xl bg-indigo-950/70 border border-indigo-500/40 shadow-lg shadow-indigo-500/10 animate-in fade-in">
-                <span className="text-xs text-indigo-300 font-bold">
+              <div className="flex items-center gap-3 rounded-2xl border border-blue-500/40 bg-blue-950/60 px-4 py-2 shadow-lg shadow-blue-500/10 animate-in fade-in">
+                <span className="text-xs font-bold text-blue-200">
                   {selectedClips.size} reel{selectedClips.size > 1 ? 's' : ''} selected
                 </span>
-                <button
-                  type="button"
-                  className="px-4 py-1.5 rounded-xl text-xs font-bold text-white bg-gradient-to-r from-pink-500 to-rose-500 hover:from-pink-600 hover:to-rose-600 shadow-md shadow-pink-500/20 transition-all cursor-pointer flex items-center gap-1.5"
+                <Button
+                  size="sm"
+                  className="bg-gradient-to-r from-blue-600 to-cyan-600 text-white hover:from-blue-500 hover:to-cyan-500"
                   onClick={() =>
                     onOpenPublishModal(
                       selectedClipsArray.map((c) => ({
@@ -223,132 +214,134 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                     )
                   }
                 >
-                  <Share2 className="w-3.5 h-3.5" /> Publish Selected ({selectedClips.size})
-                </button>
-                <button
-                  type="button"
-                  className="text-xs text-slate-400 hover:text-white transition-colors cursor-pointer"
-                  onClick={clearSelection}
-                >
+                  <Share2 data-icon="inline-start" />
+                  Publish Selected ({selectedClips.size})
+                </Button>
+                <Button variant="ghost" size="sm" onClick={clearSelection}>
                   Clear
-                </button>
+                </Button>
               </div>
             )}
           </div>
 
           {/* Grouped Folders */}
           {filteredGroups.length === 0 ? (
-            <div className="p-16 text-center border border-white/10 rounded-3xl bg-slate-900/30 backdrop-blur-md">
-              <div className="w-16 h-16 rounded-3xl bg-indigo-500/10 border border-indigo-500/20 flex items-center justify-center mx-auto mb-4 text-indigo-400">
-                <Film className="w-8 h-8" />
-              </div>
-              <h3 className="text-base font-bold text-white">No rendered clips found</h3>
-              <p className="text-xs text-slate-400 mt-1.5 max-w-sm mx-auto">
-                Paste a YouTube URL in the Studio tab and render 9:16 vertical reels to see them neatly organized here.
-              </p>
-            </div>
+            <Empty>
+              <EmptyHeader>
+                <EmptyMedia variant="icon">
+                  <Film />
+                </EmptyMedia>
+                <EmptyTitle>No rendered clips found</EmptyTitle>
+                <EmptyDescription>
+                  Paste a YouTube URL in the Studio tab and render 9:16 vertical reels to see them neatly organized here.
+                </EmptyDescription>
+              </EmptyHeader>
+            </Empty>
           ) : (
-            <div className="space-y-6">
+            <div className="flex flex-col gap-5">
               {filteredGroups.map((group) => {
                 const isCollapsed = collapsedFolders.has(group.folderName);
                 const allSelected = group.clips.every((c) => selectedClips.has(c.id || c.name));
 
                 return (
-                  <div
-                    key={group.folderName}
-                    className="glass-panel overflow-hidden transition-all duration-300"
-                  >
+                  <Card key={group.folderName} className="overflow-hidden">
                     {/* Folder Header */}
-                    <div className="p-4 bg-slate-900/70 border-b border-white/10 flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border bg-[#0d1017] p-4">
                       <div
-                        className="flex items-center gap-3 cursor-pointer flex-1 min-w-[200px]"
+                        className="flex min-w-[200px] flex-1 cursor-pointer items-center gap-3"
                         onClick={() => toggleFolder(group.folderName)}
                       >
-                        <div className="w-8 h-8 rounded-xl bg-white/5 border border-white/10 flex items-center justify-center text-slate-400 group-hover:text-white transition-colors">
+                        <div className="flex size-8 items-center justify-center rounded-xl border border-border bg-white/5 text-muted-foreground transition-colors hover:text-foreground">
                           {isCollapsed ? (
-                            <ChevronRight className="w-4 h-4 text-slate-400" />
+                            <ChevronRight className="size-4" />
                           ) : (
-                            <ChevronDown className="w-4 h-4 text-slate-400" />
+                            <ChevronDown className="size-4" />
                           )}
                         </div>
                         {isCollapsed ? (
-                          <Folder className="w-5 h-5 text-indigo-400" />
+                          <Folder className="size-5 text-blue-400" />
                         ) : (
-                          <FolderOpen className="w-5 h-5 text-indigo-400" />
+                          <FolderOpen className="size-5 text-blue-400" />
                         )}
-                        <h3 className="text-sm font-bold text-white break-words max-w-xl" title={group.folderTitle}>
+                        <h3 className="max-w-xl break-words text-sm font-bold text-foreground" title={group.folderTitle}>
                           {group.folderTitle}
                         </h3>
-                        <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-indigo-500/15 border border-indigo-500/30 text-indigo-300 font-mono">
+                        <Badge variant="default" className="font-mono">
                           {group.clips.length} reel{group.clips.length > 1 ? 's' : ''}
-                        </span>
+                        </Badge>
                       </div>
 
                       {/* Folder Actions */}
                       <div className="flex items-center gap-2">
-                        <button
-                          type="button"
-                          className="px-3 py-1.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-semibold text-slate-300 transition-all cursor-pointer flex items-center gap-1.5"
+                        <Button
+                          variant="secondary"
+                          size="sm"
                           onClick={() => toggleFolderSelection(group.folderName, !allSelected)}
                         >
                           {allSelected ? (
                             <>
-                              <CheckSquare className="w-3.5 h-3.5 text-indigo-400" /> Deselect All
+                              <CheckSquare data-icon="inline-start" className="text-blue-400" />
+                              Deselect All
                             </>
                           ) : (
                             <>
-                              <Square className="w-3.5 h-3.5 text-slate-400" /> Select All
+                              <Square data-icon="inline-start" />
+                              Select All
                             </>
                           )}
-                        </button>
+                        </Button>
 
-                        <button
-                          type="button"
-                          className="px-3 py-1.5 rounded-xl bg-indigo-500/10 hover:bg-indigo-500/20 border border-indigo-500/30 text-xs font-bold text-indigo-300 transition-all cursor-pointer flex items-center gap-1.5"
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          className="border-blue-500/30 bg-blue-500/10 text-blue-300 hover:bg-blue-500/20 hover:text-blue-200"
                           onClick={() =>
                             onOpenSubtitleStudio(group.clips[0]?.name || '', group.clips[0]?.url || '', {
-                              folderPath: group.folderName,
+                              folderPath: group.clips[0]?.folder_path || group.folderName,
                               count: group.clips.length,
                             })
                           }
                           title="Mount and burn subtitles across all reels in this folder"
                         >
-                          <Subtitles className="w-3.5 h-3.5 text-indigo-400" /> Mount Subtitles
-                        </button>
+                          <Subtitles data-icon="inline-start" />
+                          Mount Subtitles
+                        </Button>
 
-                        <button
-                          type="button"
-                          className="p-2 rounded-xl bg-white/5 hover:bg-rose-500/15 border border-white/10 hover:border-rose-500/30 text-slate-400 hover:text-rose-400 transition-all cursor-pointer"
+                        <Button
+                          variant="secondary"
+                          size="icon"
+                          className="hover:border-rose-500/30 hover:bg-rose-500/15 hover:text-rose-400"
                           onClick={() => deleteFolder(group.folderName, group.folderTitle)}
                           title="Delete folder and all clips"
                         >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
+                          <Trash2 />
+                        </Button>
                       </div>
                     </div>
 
                     {/* Clips Grid */}
                     {!isCollapsed && (
-                      <div className="p-5 grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-4">
+                      <div className="grid grid-cols-2 gap-4 p-5 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
                         {group.clips.map((clip) => {
                           const isSelected = selectedClips.has(clip.id || clip.name);
 
                           return (
                             <div
                               key={clip.id || clip.name}
-                              className={`rounded-2xl border overflow-hidden transition-all duration-300 group flex flex-col bg-slate-900/60 backdrop-blur-md ${
+                              className={cn(
+                                'group flex flex-col overflow-hidden rounded-2xl border bg-[#0c0e14] transition-all duration-200 hover:-translate-y-0.5',
                                 isSelected
-                                  ? 'border-indigo-500 shadow-xl shadow-indigo-500/25 ring-1 ring-indigo-500/50'
-                                  : 'border-white/10 hover:border-white/25 hover:shadow-xl'
-                              }`}
+                                  ? 'border-blue-500 ring-1 ring-blue-500/50 shadow-xl shadow-blue-500/20'
+                                  : 'border-border hover:border-white/25 hover:shadow-xl'
+                              )}
                             >
                               {/* 9:16 Vertical Phone Preview Frame */}
-                              <div className="relative aspect-[9/16] bg-black overflow-hidden select-none">
+                              <div className="relative aspect-[9/16] select-none overflow-hidden bg-black">
                                 {clip.thumb_url && !clip.thumb_url.includes('clip-thumbs') ? (
                                   <img
                                     src={clip.thumb_url}
                                     alt={clip.name}
-                                    className="w-full h-full object-cover transition-transform duration-500 group-hover:scale-105"
+                                    className="size-full object-cover transition-transform duration-500 group-hover:scale-[1.03]"
                                   />
                                 ) : (
                                   <video
@@ -356,13 +349,12 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                                     preload="metadata"
                                     playsInline
                                     muted
-                                    className="w-full h-full object-cover transition-transform duration-500 group-hover:scale-105 pointer-events-none"
+                                    className="pointer-events-none size-full object-cover transition-transform duration-500 group-hover:scale-[1.03]"
                                   />
                                 )}
 
-                                {/* Subtle Dark Gradient at top and bottom */}
-                                <div className="absolute inset-x-0 top-0 h-16 bg-gradient-to-b from-black/70 to-transparent pointer-events-none" />
-                                <div className="absolute inset-x-0 bottom-0 h-16 bg-gradient-to-t from-black/70 to-transparent pointer-events-none" />
+                                <div className="pointer-events-none absolute inset-x-0 top-0 h-16 bg-gradient-to-b from-black/70 to-transparent" />
+                                <div className="pointer-events-none absolute inset-x-0 bottom-0 h-16 bg-gradient-to-t from-black/70 to-transparent" />
 
                                 {/* Checkbox Selector (Top-Left) */}
                                 <div
@@ -373,87 +365,91 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                                   }}
                                 >
                                   <div
-                                    className={`w-6 h-6 rounded-lg flex items-center justify-center border transition-all ${
+                                    className={cn(
+                                      'flex size-6 items-center justify-center rounded-lg border transition-all',
                                       isSelected
-                                        ? 'bg-indigo-600 border-indigo-400 text-white shadow-md shadow-indigo-500/40'
-                                        : 'bg-black/60 backdrop-blur-md border-white/30 hover:border-white/60 text-transparent'
-                                    }`}
+                                        ? 'border-blue-400 bg-blue-600 text-white shadow-md shadow-blue-500/40'
+                                        : 'border-white/30 bg-black/60 text-transparent backdrop-blur-md hover:border-white/60'
+                                    )}
                                   >
-                                    <Check className="w-3.5 h-3.5 stroke-[3]" />
+                                    <Check className="size-3.5 stroke-[3]" />
                                   </div>
                                 </div>
 
                                 {/* Size Badge (Top-Right) */}
-                                <div className="absolute top-2.5 right-2.5 px-2 py-0.5 rounded-full bg-black/60 backdrop-blur-md border border-white/10 text-[10px] font-mono text-slate-300 pointer-events-none">
+                                <div className="pointer-events-none absolute top-2.5 right-2.5 rounded-full border border-white/10 bg-black/65 px-2 py-0.5 font-mono text-[10px] text-slate-300 backdrop-blur-md">
                                   {clip.size_mb} MB
                                 </div>
 
                                 {/* Part Badge (Bottom-Left) */}
                                 {clip.part_label && (
-                                  <div className="absolute bottom-2.5 left-2.5 z-10 px-2.5 py-0.5 rounded-lg bg-indigo-600/90 backdrop-blur-md border border-indigo-400/40 text-[10px] font-black text-white pointer-events-none shadow-lg shadow-indigo-600/30 uppercase tracking-wider">
+                                  <div className="pointer-events-none absolute bottom-2.5 left-2.5 z-10 rounded-lg border border-blue-400/40 bg-blue-600/90 px-2.5 py-0.5 text-[10px] font-black uppercase tracking-wider text-white shadow-lg backdrop-blur-md">
                                     {clip.part_label}
                                   </div>
                                 )}
 
                                 {/* Hover Play Overlay */}
                                 <div
-                                  className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center cursor-pointer backdrop-blur-[2px]"
+                                  className="absolute inset-0 flex cursor-pointer items-center justify-center bg-black/40 opacity-0 backdrop-blur-[2px] transition-opacity group-hover:opacity-100"
                                   onClick={() => onOpenPhonePlayer(clip.url, clip.name)}
                                 >
-                                  <div className="w-12 h-12 rounded-full bg-gradient-to-tr from-indigo-600 to-purple-600 text-white flex items-center justify-center shadow-xl shadow-indigo-500/50 transform group-hover:scale-110 transition-transform">
-                                    <Play className="w-5 h-5 fill-current ml-0.5" />
+                                  <div className="flex size-12 items-center justify-center rounded-full bg-gradient-to-tr from-blue-600 to-cyan-500 text-white shadow-xl shadow-blue-500/40 transition-transform group-hover:scale-105">
+                                    <Play className="ml-0.5 size-5 fill-current" />
                                   </div>
                                 </div>
                               </div>
 
                               {/* Card Body */}
-                              <div className="p-3 flex flex-col justify-between flex-1 gap-2.5">
+                              <div className="flex flex-1 flex-col justify-between gap-2.5 p-3">
                                 <h4
-                                  className="text-xs font-semibold text-white break-words leading-relaxed group-hover:text-indigo-300 transition-colors select-text"
+                                  className="select-text break-words text-xs font-semibold leading-relaxed text-foreground transition-colors group-hover:text-blue-300"
                                   title={clip.name}
                                 >
                                   {clip.name}
                                 </h4>
 
                                 {/* Action Buttons Strip */}
-                                <div className="grid grid-cols-4 gap-1 pt-1 border-t border-white/5">
-                                  <button
-                                    type="button"
-                                    className="p-2 rounded-xl bg-white/5 hover:bg-indigo-500/20 border border-white/10 hover:border-indigo-500/40 text-slate-400 hover:text-indigo-300 flex items-center justify-center transition-all cursor-pointer"
+                                <div className="grid grid-cols-4 gap-1 border-t border-border pt-1.5">
+                                  <Button
+                                    variant="secondary"
+                                    size="icon"
+                                    className="w-full hover:border-blue-500/40 hover:bg-blue-500/15 hover:text-blue-300"
                                     onClick={() => onOpenSubtitleStudio(clip.name, clip.url)}
                                     title="Open Subtitle Studio"
                                   >
-                                    <Subtitles className="w-3.5 h-3.5" />
-                                  </button>
+                                    <Subtitles />
+                                  </Button>
 
-                                  <button
-                                    type="button"
-                                    className="p-2 rounded-xl bg-white/5 hover:bg-pink-500/20 border border-white/10 hover:border-pink-500/40 text-slate-400 hover:text-pink-300 flex items-center justify-center transition-all cursor-pointer"
+                                  <Button
+                                    variant="secondary"
+                                    size="icon"
+                                    className="w-full hover:border-cyan-500/40 hover:bg-cyan-500/15 hover:text-cyan-300"
                                     onClick={() =>
                                       onOpenPublishModal([{ name: clip.name, url: clip.url, thumb: clip.thumb_url }])
                                     }
                                     title="Publish / Schedule Reel"
                                   >
-                                    <Share2 className="w-3.5 h-3.5" />
-                                  </button>
+                                    <Share2 />
+                                  </Button>
 
                                   <a
                                     href={clip.url}
                                     download={clip.name}
-                                    className="p-2 rounded-xl bg-white/5 hover:bg-emerald-500/20 border border-white/10 hover:border-emerald-500/40 text-slate-400 hover:text-emerald-300 flex items-center justify-center transition-all cursor-pointer"
+                                    className="inline-flex h-8 w-full items-center justify-center rounded-xl border border-border bg-secondary text-secondary-foreground transition-all hover:border-emerald-500/40 hover:bg-emerald-500/15 hover:text-emerald-300 active:scale-[0.98]"
                                     title="Download MP4"
                                   >
-                                    <Download className="w-3.5 h-3.5" />
+                                    <Download className="size-3.5" />
                                   </a>
 
-                                  <button
-                                    type="button"
-                                    className="p-2 rounded-xl bg-white/5 hover:bg-rose-500/20 border border-white/10 hover:border-rose-500/40 text-slate-400 hover:text-rose-400 flex items-center justify-center transition-all cursor-pointer"
+                                  <Button
+                                    variant="secondary"
+                                    size="icon"
+                                    className="w-full hover:border-rose-500/40 hover:bg-rose-500/15 hover:text-rose-400"
                                     onClick={() => deleteClip(clip.id || clip.name, clip.name)}
                                     title="Delete clip"
                                   >
-                                    <Trash2 className="w-3.5 h-3.5" />
-                                  </button>
+                                    <Trash2 />
+                                  </Button>
                                 </div>
                               </div>
                             </div>
@@ -461,7 +457,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                         })}
                       </div>
                     )}
-                  </div>
+                  </Card>
                 );
               })}
             </div>
@@ -469,17 +465,19 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
         </div>
       ) : (
         /* Source Downloads View */
-        <div className="space-y-4">
+        <div className="flex flex-col gap-3">
           {filteredDownloads.length === 0 ? (
-            <div className="p-16 text-center border border-white/10 rounded-3xl bg-slate-900/30 backdrop-blur-md">
-              <div className="w-16 h-16 rounded-3xl bg-indigo-500/10 border border-indigo-500/20 flex items-center justify-center mx-auto mb-4 text-indigo-400">
-                <Download className="w-8 h-8" />
-              </div>
-              <h3 className="text-base font-bold text-white">No cached source downloads</h3>
-              <p className="text-xs text-slate-400 mt-1.5 max-w-sm mx-auto">
-                Downloaded YouTube videos will appear here for instant slicing and Opus Clip AI moment detection without re-downloading.
-              </p>
-            </div>
+            <Empty>
+              <EmptyHeader>
+                <EmptyMedia variant="icon">
+                  <Download />
+                </EmptyMedia>
+                <EmptyTitle>No cached source downloads</EmptyTitle>
+                <EmptyDescription>
+                  Downloaded YouTube videos will appear here for instant slicing and Opus Clip AI moment detection without re-downloading.
+                </EmptyDescription>
+              </EmptyHeader>
+            </Empty>
           ) : (
             filteredDownloads.map((item) => {
               const filename = item.filename || item.name || '';
@@ -494,25 +492,25 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                   : null);
 
               return (
-                <div
+                <Card
                   key={filename}
-                  className="glass-panel p-5 flex flex-col md:flex-row items-start md:items-center justify-between gap-4 transition-all hover:border-indigo-500/30"
+                  className="flex flex-col items-start justify-between gap-4 p-5 hover:border-blue-500/35 md:flex-row md:items-center"
                 >
                   <div className="flex items-start gap-4">
-                    <div className="w-12 h-12 rounded-2xl bg-indigo-500/15 border border-indigo-500/30 flex items-center justify-center text-indigo-400 shrink-0">
-                      <Film className="w-6 h-6" />
+                    <div className="flex size-12 shrink-0 items-center justify-center rounded-2xl border border-blue-500/30 bg-blue-500/15 text-blue-400">
+                      <Film className="size-6" />
                     </div>
-                    <div>
-                      <h4 className="text-sm font-bold text-white break-words">{title}</h4>
-                      <div className="flex items-center gap-3 mt-1.5 text-xs text-slate-400 font-mono">
-                        <span className="px-2 py-0.5 rounded-full bg-white/5 border border-white/10">
+                    <div className="flex flex-col gap-1.5">
+                      <h4 className="break-words text-sm font-bold text-foreground">{title}</h4>
+                      <div className="flex items-center gap-3 font-mono text-xs text-muted-foreground">
+                        <Badge variant="secondary" className="font-mono">
                           {typeof item.size_mb === 'number' ? item.size_mb : 0} MB
-                        </span>
+                        </Badge>
                         {durationFormatted && (
                           <>
                             <span>•</span>
                             <span className="flex items-center gap-1">
-                              <Clock className="w-3.5 h-3.5 text-slate-500" />
+                              <Clock className="size-3.5 text-slate-500" />
                               {durationFormatted}
                             </span>
                           </>
@@ -521,33 +519,38 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                     </div>
                   </div>
 
-                  <div className="flex items-center gap-2.5 self-end md:self-center">
-                    <button
-                      type="button"
-                      className="px-3.5 py-2 rounded-xl bg-purple-500/15 hover:bg-purple-500/25 border border-purple-500/40 text-purple-300 text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5"
+                  <div className="flex flex-wrap items-center gap-2 self-end md:self-center">
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      className="border-cyan-500/40 bg-cyan-500/10 text-cyan-300 hover:bg-cyan-500/20"
                       onClick={() => onOpenViralModal(filename)}
                     >
-                      <Sparkles className="w-3.5 h-3.5 text-purple-400" /> Detect Viral Moments
-                    </button>
+                      <Sparkles data-icon="inline-start" />
+                      Detect Viral Moments
+                    </Button>
 
-                    <button
-                      type="button"
-                      className="px-3.5 py-2 rounded-xl bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-500/40 text-indigo-300 text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5"
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      className="border-blue-500/40 bg-blue-500/10 text-blue-300 hover:bg-blue-500/20"
                       onClick={() => onSliceInStudio(filename)}
                     >
-                      <Scissors className="w-3.5 h-3.5 text-indigo-400" /> Slice in Studio
-                    </button>
+                      <Scissors data-icon="inline-start" />
+                      Slice in Studio
+                    </Button>
 
-                    <button
-                      type="button"
-                      className="p-2 rounded-xl bg-white/5 hover:bg-rose-500/15 border border-white/10 hover:border-rose-500/40 text-slate-400 hover:text-rose-400 transition-all cursor-pointer"
+                    <Button
+                      variant="secondary"
+                      size="icon"
+                      className="hover:border-rose-500/40 hover:bg-rose-500/15 hover:text-rose-400"
                       onClick={() => deleteDownload(filename)}
                       title="Delete source video"
                     >
-                      <Trash2 className="w-4 h-4" />
-                    </button>
+                      <Trash2 />
+                    </Button>
                   </div>
-                </div>
+                </Card>
               );
             })
           )}

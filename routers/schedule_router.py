@@ -13,6 +13,12 @@ from publisher.scheduler import (
     update_scheduled_post,
     delete_scheduled_post,
     publish_scheduled_post_now,
+    pause_scheduled_post,
+    resume_scheduled_post,
+    retry_scheduled_post,
+    is_scheduler_paused,
+    pause_scheduler,
+    resume_scheduler,
 )
 
 router = APIRouter(prefix="/api/schedule", tags=["Scheduling"])
@@ -47,6 +53,26 @@ def list_scheduled_posts(status: Optional[str] = "all"):
         return {"posts": posts}
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc))
+
+
+@router.get("/scheduler/status")
+def get_scheduler_status():
+    """Return whether the background auto-publishing scheduler daemon is paused."""
+    return {"paused": is_scheduler_paused()}
+
+
+@router.post("/scheduler/pause")
+def pause_scheduler_endpoint():
+    """Pause the background auto-publishing scheduler daemon."""
+    paused = pause_scheduler()
+    return {"success": True, "paused": paused}
+
+
+@router.post("/scheduler/resume")
+def resume_scheduler_endpoint():
+    """Resume the background auto-publishing scheduler daemon."""
+    paused = resume_scheduler()
+    return {"success": True, "paused": paused}
 
 
 @router.get("/{schedule_id}")
@@ -90,6 +116,42 @@ def trigger_publish_now(schedule_id: str):
     """
     try:
         res = publish_scheduled_post_now(schedule_id)
+        return res
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+@router.post("/{schedule_id}/pause")
+def pause_schedule_endpoint(schedule_id: str):
+    """Pause a pending or publishing scheduled post."""
+    try:
+        post = pause_scheduled_post(schedule_id)
+        return {"success": True, "post": post}
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+@router.post("/{schedule_id}/resume")
+def resume_schedule_endpoint(schedule_id: str):
+    """Resume a paused scheduled post."""
+    try:
+        post = resume_scheduled_post(schedule_id)
+        return {"success": True, "post": post}
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+@router.post("/{schedule_id}/retry")
+def retry_schedule_endpoint(schedule_id: str):
+    """Retry a failed scheduled post from the failed stage/channels."""
+    try:
+        res = retry_scheduled_post(schedule_id)
         return res
     except ValueError as ve:
         raise HTTPException(status_code=400, detail=str(ve))

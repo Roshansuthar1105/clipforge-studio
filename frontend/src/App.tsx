@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { Suspense, lazy, useState, useEffect } from 'react';
 import { Header, type AppView } from './components/layout/Header';
 import { GlobalJobProgress } from './components/layout/GlobalJobProgress';
 import { StudioView } from './components/studio/StudioView';
@@ -6,11 +6,36 @@ import { JobsView } from './components/jobs/JobsView';
 import { LibraryView } from './components/library/LibraryView';
 import { AccountsView } from './components/accounts/AccountsView';
 
-// Dedicated Full-Page Task Views (No longer cramped in modals!)
-import { SubtitleStudioView } from './components/subtitles/SubtitleStudioView';
-import { ViralMomentsView } from './components/viral/ViralMomentsView';
-import { GuideView } from './components/accounts/GuideView';
-import { SpeedTestView } from './components/speedtest/SpeedTestView';
+// Lazy-loaded full-page views to keep initial JS bundle lean
+const SubtitleStudioView = lazy(() =>
+  import('./components/subtitles/SubtitleStudioView').then((m) => ({ default: m.SubtitleStudioView }))
+);
+const ViralMomentsView = lazy(() =>
+  import('./components/viral/ViralMomentsView').then((m) => ({ default: m.ViralMomentsView }))
+);
+const GuideView = lazy(() =>
+  import('./components/accounts/GuideView').then((m) => ({ default: m.GuideView }))
+);
+const SpeedTestView = lazy(() =>
+  import('./components/speedtest/SpeedTestView').then((m) => ({ default: m.SpeedTestView }))
+);
+
+const VALID_VIEWS: readonly AppView[] = [
+  'studio',
+  'jobs',
+  'library',
+  'accounts',
+  'subtitles',
+  'viral',
+  'guide',
+  'speedtest',
+];
+
+function getInitialViewFromHash(): AppView {
+  if (typeof window === 'undefined') return 'studio';
+  const hash = window.location.hash.replace('#', '') as AppView;
+  return VALID_VIEWS.includes(hash) ? hash : 'studio';
+}
 
 // Compact Dialog Modals (Background scroll locked!)
 import { PublishModal } from './components/publisher/PublishModal';
@@ -28,7 +53,7 @@ import { useStudioStore } from './stores/useStudioStore';
 import { useLibraryStore } from './stores/useLibraryStore';
 
 export const App: React.FC = () => {
-  const [currentView, setCurrentView] = useState<AppView>('studio');
+  const [currentView, setCurrentView] = useState<AppView>(getInitialViewFromHash);
   const [previousView, setPreviousView] = useState<AppView>('studio');
 
   // Dedicated View parameters
@@ -41,36 +66,35 @@ export const App: React.FC = () => {
   const [phoneVideoUrl, setPhoneVideoUrl] = useState<string | null>(null);
   const [phoneVideoName, setPhoneVideoName] = useState<string | null>(null);
 
-  const { initAuth, checkDbStatus } = useAuthStore();
-  const { activeJobId, startJobPolling } = useJobsStore();
   const { openSubtitleStudio } = useSubtitleStore();
   const { openPublishModal } = usePublishStore();
   const { fetchPreview } = useStudioStore();
 
   useEffect(() => {
-    // Sync initial route from URL hash
-    const hash = window.location.hash.replace('#', '') as AppView;
-    if (['studio', 'jobs', 'library', 'accounts', 'subtitles', 'viral', 'guide', 'speedtest'].includes(hash)) {
-      setCurrentView(hash);
-    }
-
     const onHashChange = () => {
       const h = window.location.hash.replace('#', '') as AppView;
-      if (['studio', 'jobs', 'library', 'accounts', 'subtitles', 'viral', 'guide', 'speedtest'].includes(h)) {
+      if (VALID_VIEWS.includes(h)) {
         setCurrentView(h);
       }
     };
     window.addEventListener('hashchange', onHashChange);
 
     // Initial stores initialization
-    initAuth();
-    checkDbStatus();
+    useAuthStore.getState().initAuth();
+    useAuthStore.getState().checkDbStatus();
     useLibraryStore.getState().loadStorageMetrics();
 
-    // Check if there's an ongoing job to resume
+    const { activeJobId, startJobPolling } = useJobsStore.getState();
     if (activeJobId) {
       startJobPolling(activeJobId);
     }
+
+    const { activeSubtitleJobId, startSubtitleJobPolling } = useSubtitleStore.getState();
+    if (activeSubtitleJobId) {
+      startSubtitleJobPolling(activeSubtitleJobId);
+    }
+
+    usePublishStore.getState().restorePersistedPublishJob();
 
     return () => window.removeEventListener('hashchange', onHashChange);
   }, []);
@@ -133,7 +157,7 @@ export const App: React.FC = () => {
   };
 
   return (
-    <div className="min-h-screen bg-[#080b13] text-slate-100 flex flex-col selection:bg-indigo-500 selection:text-white">
+    <div className="flex min-h-screen flex-col bg-background text-foreground selection:bg-primary selection:text-primary-foreground">
       {/* Top Header */}
       <Header currentView={currentView} onSwitchView={handleSwitchView} />
 
@@ -164,30 +188,38 @@ export const App: React.FC = () => {
           <AccountsView onOpenGuidePage={handleOpenGuideView} />
         )}
 
-        {/* Dedicated Full Page 1: Subtitle & Caption Studio */}
-        {currentView === 'subtitles' && (
-          <SubtitleStudioView onBack={handleBack} />
-        )}
+        <Suspense
+          fallback={
+            <div className="flex items-center justify-center py-24 text-sm text-slate-400">
+              Loading view...
+            </div>
+          }
+        >
+          {/* Dedicated Full Page 1: Subtitle & Caption Studio */}
+          {currentView === 'subtitles' && (
+            <SubtitleStudioView onBack={handleBack} />
+          )}
 
-        {/* Dedicated Full Page 2: Opus AI Viral Moments Analyzer */}
-        {currentView === 'viral' && (
-          <ViralMomentsView
-            onBack={handleBack}
-            sourceFile={viralSourceFile}
-            sourceUrl={viralSourceUrl}
-            onSliceSuccess={() => handleSwitchView('jobs')}
-          />
-        )}
+          {/* Dedicated Full Page 2: Opus AI Viral Moments Analyzer */}
+          {currentView === 'viral' && (
+            <ViralMomentsView
+              onBack={handleBack}
+              sourceFile={viralSourceFile}
+              sourceUrl={viralSourceUrl}
+              onSliceSuccess={() => handleSwitchView('jobs')}
+            />
+          )}
 
-        {/* Dedicated Full Page 3: Social Channel Setup Guide */}
-        {currentView === 'guide' && (
-          <GuideView onBack={handleBack} defaultTab={guideDefaultTab} />
-        )}
+          {/* Dedicated Full Page 3: Social Channel Setup Guide */}
+          {currentView === 'guide' && (
+            <GuideView onBack={handleBack} defaultTab={guideDefaultTab} />
+          )}
 
-        {/* Dedicated Full Page 4: Network & Server Speed Test */}
-        {currentView === 'speedtest' && (
-          <SpeedTestView onBack={handleBack} />
-        )}
+          {/* Dedicated Full Page 4: Network & Server Speed Test */}
+          {currentView === 'speedtest' && (
+            <SpeedTestView onBack={handleBack} />
+          )}
+        </Suspense>
       </main>
 
       {/* Compact Dialog Modals (Background scrolling is frozen when open) */}

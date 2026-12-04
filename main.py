@@ -11,6 +11,7 @@ import asyncio
 import logging
 import threading
 import subprocess
+from functools import lru_cache
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs, urlunparse, quote, unquote
 import urllib.parse
@@ -28,6 +29,23 @@ from services.ffmpeg_utils import (
     build_video_encoder_args,
     get_max_encode_workers,
     run_ffmpeg_with_fallback,
+)
+from services.media_utils import (
+    VIDEO_EXTENSIONS,
+    JobPausedError,
+    create_safe_temp_ass_path,
+    ensure_clip_thumbnail,
+    escape_filter_path,
+    extract_part_number,
+    extract_video_id,
+    find_file_in_dir,
+    format_duration,
+    get_video_duration_cached,
+    has_audio_stream,
+    is_ignored_clip_filename,
+    probe_duration,
+    resolve_safe_subpath,
+    run_subprocess_cancellable as run_command,
 )
 
 # --------------------------------------------------
@@ -66,12 +84,11 @@ from routers.subtitles_router import router as subtitles_router
 from routers.viral_router import router as viral_router
 from routers.schedule_router import router as schedule_router
 from routers.speedtest_router import router as speedtest_router
+from routers.youtube_cookies_router import router as youtube_cookies_router
 from publisher.scheduler import start_scheduler_daemon
 from services.ytdlp_utils import (
-    get_yt_dlp_options,
+    yt_dlp_options_context,
     clean_ytdlp_error,
-    get_cookies_status,
-    save_cookies_text,
     init_cookies_from_env,
 )
 
@@ -159,6 +176,7 @@ app.include_router(subtitles_router, prefix="/api/subtitles")
 app.include_router(viral_router)
 app.include_router(schedule_router)
 app.include_router(speedtest_router)
+app.include_router(youtube_cookies_router)
 
 if FRONTEND_DIST_DIR.exists() and (FRONTEND_DIST_DIR / "assets").exists():
     app.mount(
@@ -174,9 +192,10 @@ app.mount(
 )
 
 jobs = {}
-jobs_lock = threading.Lock()
+jobs_lock = threading.RLock()
 job_output_dirs = {}
 job_cancel_events: dict[str, threading.Event] = {}
+job_pause_events: dict[str, threading.Event] = {}
 
 
 
@@ -268,6 +287,7 @@ class ClipRequest(BaseModel):
 
     # "blur" for cinematic blurred 9:16 background, "black" for classic bars.
     background_style: str = "blur"
+    auto_reframe: bool = True
 
     # When True, generate only the first clip (fast preview / test render).
     is_preview: bool = False
@@ -367,71 +387,6 @@ def resolve_ai_viral_folder_name(
     return f"{clean_base} - ai generated"
 
 
-def extract_video_id(url: str) -> str | None:
-    """
-    Extract the YouTube video ID from any supported URL form:
-      https://www.youtube.com/watch?v=XXXXXXXXXXX
-      https://youtu.be/XXXXXXXXXXX
-      https://www.youtube.com/shorts/XXXXXXXXXXX
-    Returns the 11-character ID, or None if it cannot be parsed.
-    """
-    url = url.strip()
-    parsed = urlparse(url)
-    host = (parsed.hostname or "").lower()
-
-    # youtu.be short links
-    if host in ("youtu.be", "www.youtu.be"):
-        vid = parsed.path.lstrip("/").split("/")[0].split("?")[0]
-        return vid if len(vid) == 11 else None
-
-    # /shorts/<id>
-    if "/shorts/" in parsed.path:
-        vid = parsed.path.split("/shorts/")[1].split("/")[0].split("?")[0]
-        return vid if len(vid) == 11 else None
-
-    # /watch?v=<id>
-    qs = parse_qs(parsed.query)
-    vids = qs.get("v", [])
-    if vids:
-        vid = vids[0]
-        return vid if len(vid) == 11 else None
-
-    return None
-
-
-def find_file_in_dir(directory: Path, filename: str) -> Path | None:
-    """Find a file by exact, relative subpath, or URL-unquoted name in directory or subdirectories."""
-    if not directory.exists():
-        return None
-    import urllib.parse
-    clean_name = urllib.parse.unquote(filename).replace("\\", "/").strip("/")
-    safe_target = Path(clean_name).name
-    raw_target = Path(filename).name
-
-    # Check direct relative path from directory first
-    try:
-        direct_sub = directory / clean_name
-        if direct_sub.is_file():
-            return direct_sub
-        direct_sub_raw = directory / filename.replace("\\", "/").strip("/")
-        if direct_sub_raw.is_file():
-            return direct_sub_raw
-    except Exception:
-        pass
-
-    direct = directory / safe_target
-    if direct.is_file():
-        return direct
-    direct_raw = directory / raw_target
-    if direct_raw.is_file():
-        return direct_raw
-
-    for p in directory.rglob("*"):
-        if p.is_file() and (p.name == safe_target or p.name == raw_target):
-            return p
-    return None
-
-
 def ensure_clip_thumbnail(clip_path: Path) -> Path | None:
     """Return thumbnail path if already existing on disk (thumbnail image creation disabled)."""
     if not clip_path.exists() or not clip_path.is_file():
@@ -440,8 +395,6 @@ def ensure_clip_thumbnail(clip_path: Path) -> Path | None:
     if thumb_path.exists() and thumb_path.stat().st_size > 0:
         return thumb_path
     return None
-
-
 def find_cached_source(download_folder: Path, video_id: str) -> Path | None:
     """
     Search *download_folder* for a previously downloaded file whose name
@@ -477,176 +430,6 @@ def check_url(url: str):
         )
 
 
-def run_command(command: list[str], cancel_event: Optional[threading.Event] = None) -> str:
-    """Run a command and return useful error output, supporting responsive cancellation."""
-    try:
-        proc = subprocess.Popen(
-            command,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            errors="replace",
-        )
-    except FileNotFoundError as error:
-        raise RuntimeError(
-            f"Required program was not found: {command[0]}. "
-            "Install FFmpeg and make sure ffmpeg.exe and "
-            "ffprobe.exe are available in PATH."
-        ) from error
-
-    stdout, stderr = "", ""
-    while proc.poll() is None:
-        if cancel_event and cancel_event.is_set():
-            try:
-                proc.terminate()
-                proc.wait(timeout=2)
-            except Exception:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
-            raise RuntimeError("Process cancelled by user")
-        try:
-            out, err = proc.communicate(timeout=0.2)
-            stdout += out or ""
-            stderr += err or ""
-            break
-        except subprocess.TimeoutExpired:
-            pass
-
-    if proc.returncode is None:
-        proc.poll()
-    if proc.returncode is not None and proc.returncode != 0:
-        message = (stderr or stdout or "Command failed").strip()
-        raise RuntimeError(message[-4000:])
-
-    return (stdout or "").strip()
-
-
-def run_ffmpeg_with_progress(
-    command: list[str],
-    total_duration: float,
-    on_progress: Optional[Any] = None,
-    cancel_event: Optional[threading.Event] = None,
-) -> str:
-    """Run FFmpeg with real-time second-by-second progress tracking and cancel support."""
-    # Ensure -nostats, -loglevel error, and -progress pipe:1 are inserted before input args
-    full_cmd = [command[0], "-nostats", "-loglevel", "error", "-progress", "pipe:1", *command[1:]]
-    try:
-        proc = subprocess.Popen(
-            full_cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            errors="replace",
-        )
-    except FileNotFoundError as error:
-        raise RuntimeError(
-            f"Required program was not found: {command[0]}. "
-            "Install FFmpeg and make sure ffmpeg.exe and "
-            "ffprobe.exe are available in PATH."
-        ) from error
-
-    stderr_lines = []
-
-    def _drain_stderr():
-        try:
-            for l in proc.stderr:
-                stderr_lines.append(l)
-        except Exception:
-            pass
-
-    t_err = threading.Thread(target=_drain_stderr, daemon=True)
-    t_err.start()
-
-    last_update = 0.0
-
-    while True:
-        if cancel_event and cancel_event.is_set():
-            try:
-                proc.terminate()
-                proc.wait(timeout=2)
-            except Exception:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
-            raise RuntimeError("Process cancelled by user")
-
-        line = proc.stdout.readline()
-        if not line:
-            if proc.poll() is not None:
-                break
-            time.sleep(0.01)
-            continue
-
-        line = line.strip()
-        if line.startswith("out_time_us="):
-            try:
-                us = int(line.split("=")[1])
-                secs = us / 1_000_000.0
-                now = time.time()
-                if on_progress and (now - last_update >= 0.25 or secs >= total_duration):
-                    last_update = now
-                    on_progress(secs, total_duration)
-            except Exception:
-                pass
-        elif line == "progress=end":
-            if on_progress:
-                on_progress(total_duration, total_duration)
-            break
-
-    try:
-        proc.wait(timeout=5)
-    except Exception:
-        pass
-    t_err.join(timeout=1)
-
-    if proc.returncode != 0:
-        message = "".join(stderr_lines).strip() or "FFmpeg encoding failed"
-        raise RuntimeError(message[-4000:])
-
-    return ""
-
-
-def probe_duration(video_path: Path) -> float:
-    output = run_command([
-        "ffprobe",
-        "-v", "error",
-        "-show_entries", "format=duration",
-        "-of", "default=noprint_wrappers=1:nokey=1",
-        str(video_path),
-    ])
-
-    try:
-        duration = float(output)
-    except ValueError as error:
-        raise RuntimeError(
-            f"Could not read video duration: {video_path.name}"
-        ) from error
-
-    if not math.isfinite(duration) or duration <= 0:
-        raise RuntimeError("The downloaded video has an invalid duration.")
-
-    return duration
-
-
-def has_audio_stream(video_path: Path) -> bool:
-    """Check if video file contains at least one audio stream."""
-    try:
-        output = run_command([
-            "ffprobe",
-            "-v", "error",
-            "-select_streams", "a:0",
-            "-show_entries", "stream=codec_type",
-            "-of", "default=noprint_wrappers=1:nokey=1",
-            str(video_path),
-        ])
-        return bool(output.strip())
-    except Exception:
-        return True
-
-
 def contains_emoji(text: str) -> bool:
     """Check if the text contains any emoji or pictorial symbols."""
     for char in text:
@@ -658,11 +441,11 @@ def contains_emoji(text: str) -> bool:
             or 0x1F700 <= cp <= 0x1F77F  # Alchemical Symbols
             or 0x1F780 <= cp <= 0x1F7FF  # Geometric Shapes Extended
             or 0x1F800 <= cp <= 0x1F8FF  # Supplemental Arrows-C
-            or 0x1F900 <= cp <= 0x1F9FF  # Supplemental Symbols and Pictographs (🤫, 🥳, etc.)
+            or 0x1F900 <= cp <= 0x1F9FF  # Supplemental Symbols and Pictographs
             or 0x1FA00 <= cp <= 0x1FA6F  # Chess Symbols
             or 0x1FA70 <= cp <= 0x1FAFF  # Symbols and Pictographs Extended-A
-            or 0x2600 <= cp <= 0x26FF    # Misc symbols (⚡, ☀️, ☔, etc.)
-            or 0x2700 <= cp <= 0x27BF    # Dingbats (✨, ✂️, etc.)
+            or 0x2600 <= cp <= 0x26FF    # Misc symbols
+            or 0x2700 <= cp <= 0x27BF    # Dingbats
             or 0xFE00 <= cp <= 0xFE0F    # Variation Selectors
             or 0x1F1E6 <= cp <= 0x1F1FF  # Flags / regional indicators
         ):
@@ -675,60 +458,42 @@ def contains_devanagari(text: str) -> bool:
     return any(0x0900 <= ord(c) <= 0x097F for c in text)
 
 
-def find_windows_font(text: str = "") -> Path:
-    """
-    Find the best font on Windows or Linux to render the given text without tofu boxes ([]).
-    - If text contains Emojis (e.g. 'WAIT FOR IT... 🤫'): Use Segoe UI Emoji / Noto Color Emoji.
-    - If text contains Hindi / Devanagari (e.g. 'खुश हूँ'): Use Mangal / Nirmala UI.
-    - Otherwise: Use Arial Bold / DejaVu Sans Bold.
-    """
+@lru_cache(maxsize=8)
+def _find_font_by_script(has_emoji: bool, has_devanagari: bool) -> Path:
     windir = Path(os.environ.get("WINDIR", r"C:\Windows"))
-    text_str = str(text or "")
 
-    # If text has emojis, Segoe UI Emoji has both emoji glyphs AND full English/Latin characters
-    if contains_emoji(text_str):
-        emoji_candidates = [
+    if has_emoji:
+        for c in (
             windir / "Fonts" / "seguiemj.ttf",
             windir / "Fonts" / "seguisym.ttf",
             Path("/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf"),
             Path("/usr/share/fonts/truetype/ancient-scripts/Symbola.ttf"),
-        ]
-        for c in emoji_candidates:
+        ):
             if c.exists():
                 return c
 
-    # If text has Hindi / Devanagari script
-    if contains_devanagari(text_str):
-        devanagari_candidates = [
+    if has_devanagari:
+        for c in (
             windir / "Fonts" / "mangalb.ttf",
             windir / "Fonts" / "mangal.ttf",
             windir / "Fonts" / "Nirmala.ttc",
             Path("/usr/share/fonts/truetype/lohit-devanagari/Lohit-Devanagari.ttf"),
             Path("/usr/share/fonts/truetype/noto/NotoSansDevanagari-Bold.ttf"),
-        ]
-        for c in devanagari_candidates:
+        ):
             if c.exists():
                 return c
 
-    # Default bold Latin font
-    candidates = [
+    for candidate in (
         windir / "Fonts" / "arialbd.ttf",
         windir / "Fonts" / "arial.ttf",
         windir / "Fonts" / "segoeuib.ttf",
         Path("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"),
         Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
-    ]
-
-    for candidate in candidates:
+    ):
         if candidate.exists():
             return candidate
 
-    # Fallback to Segoe UI Emoji or Arial if standard bold isn't found
-    fallbacks = [
-        windir / "Fonts" / "seguiemj.ttf",
-        windir / "Fonts" / "arial.ttf",
-    ]
-    for c in fallbacks:
+    for c in (windir / "Fonts" / "seguiemj.ttf", windir / "Fonts" / "arial.ttf"):
         if c.exists():
             return c
 
@@ -737,40 +502,76 @@ def find_windows_font(text: str = "") -> Path:
     )
 
 
-def escape_filter_path(path: Path) -> str:
-    """Escape a Windows path for FFmpeg filter syntax."""
-    return str(path).replace("\\", "/").replace(":", r"\:")
+def find_windows_font(text: str = "") -> Path:
+    """Find the best cached font on Windows or Linux to render the given text without tofu boxes."""
+    text_str = str(text or "")
+    return _find_font_by_script(contains_emoji(text_str), contains_devanagari(text_str))
 
 
 def escape_drawtext(value: str) -> str:
     """Escape special characters used in FFmpeg drawtext text."""
-    value = value.replace("\\", r"\\")
-    value = value.replace(":", r"\:")
-    value = value.replace("'", r"\'")
-    value = value.replace("%", r"\%")
-    value = value.replace(",", r"\,")
-    value = value.replace("[", r"\[")
-    value = value.replace("]", r"\]")
+    for ch in ("\\", ":", "'", "%", ",", "[", "]"):
+        value = value.replace(ch, f"\\{ch}")
     return value
 
 
+_job_last_db_flush: dict[str, float] = {}
+
+
 def update_job(job_id: str, **values):
+    snapshot = None
+    should_flush_db = False
+    force_transition = bool(values.pop("_force_transition", False))
     with jobs_lock:
-        if job_id in jobs:
-            # Prevent overwriting a cancelled job with completed/failed
-            if jobs[job_id].get("status") == "cancelled" and values.get("status") not in (None, "cancelled"):
+        if job_id not in jobs:
+            return
+        cur_status = jobs[job_id].get("status")
+        new_status = values.get("status")
+        # Prevent overwriting a cancelled or paused job with stale background updates
+        if not force_transition:
+            if cur_status == "cancelled" and new_status not in (None, "cancelled"):
                 return
-            if "message" in values and "stage_msg" not in values:
-                values["stage_msg"] = values["message"]
-            elif "stage_msg" in values and "message" not in values:
-                values["message"] = values["stage_msg"]
-            jobs[job_id].update(values)
-            jobs[job_id]["updated_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
-            if db.is_db_connected():
-                try:
-                    db.db_save_job(jobs[job_id])
-                except Exception:
-                    pass
+            if cur_status == "paused" and new_status not in (None, "paused", "cancelled"):
+                return
+        if "message" in values and "stage_msg" not in values:
+            values["stage_msg"] = values["message"]
+        elif "stage_msg" in values and "message" not in values:
+            values["message"] = values["stage_msg"]
+        jobs[job_id].update(values)
+        jobs[job_id]["updated_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+        now = time.monotonic()
+        is_terminal = jobs[job_id].get("status") in ("completed", "failed", "cancelled", "error", "paused")
+        has_new_files = "files" in values
+        if is_terminal or has_new_files or (now - _job_last_db_flush.get(job_id, 0.0) >= 1.5):
+            _job_last_db_flush[job_id] = now
+            should_flush_db = True
+            snapshot = dict(jobs[job_id])
+        if is_terminal:
+            _job_last_db_flush.pop(job_id, None)
+
+    if should_flush_db and snapshot is not None and db.is_db_connected():
+        try:
+            db.db_save_job(snapshot)
+        except Exception:
+            pass
+
+
+def _update_job_checkpoint(job_id: str, **cp_values) -> None:
+    """Merge checkpoint metadata onto a job for stage-aware resume and retry."""
+    with jobs_lock:
+        job = jobs.get(job_id)
+        if not job:
+            return
+        cp = dict(job.get("checkpoint") or {})
+        cp.update(cp_values)
+        job["checkpoint"] = cp
+        snapshot = dict(job)
+    if db.is_db_connected():
+        try:
+            db.db_save_job(snapshot)
+        except Exception:
+            pass
 
 
 # --------------------------------------------------
@@ -813,20 +614,22 @@ def _normalize_job_sub_styles(custom_style: Optional[Dict[str, Any]]) -> Dict[st
     """Merge user-supplied subtitle style dict with safe defaults for ASS generation."""
     styles: Dict[str, Any] = {
         "preset_name": "hormozi",
-        "font_family": "Arial Black",
-        "font_size": 48,
+        "font_family": "Verdana",
+        "font_size": 64,
         "text_color": "#FFFFFF",
         "primary_color": "#FFFFFF",
-        "highlight_color": "#FACC15",
+        "highlight_color": "#4B9FF5",
+        "highlight_style": "pop",
         "outline_color": "#000000",
-        "outline_width": 0.5,
+        "outline_width": 0.0,
         "shadow_depth": 1.5,
-        "position_percent": 83,
+        "position_preset": "safe",
+        "position_percent": 79,
         "uppercase": True,
         "text_transform": "uppercase",
         "highlight_mode": "active_word",
         "words_per_screen": 3,
-        "margin_v": 320,
+        "margin_v": 403,
     }
     if custom_style:
         styles.update(custom_style)
@@ -986,16 +789,41 @@ def _dispatch_auto_publish_for_job(
     return meta_updates
 
 
-def process_job(job_id: str, request: ClipRequest, cancel_event: Optional[threading.Event] = None):
+def process_job(
+    job_id: str,
+    request: ClipRequest,
+    cancel_event: Optional[threading.Event] = None,
+    pause_event: Optional[threading.Event] = None,
+    resume_checkpoint: Optional[dict] = None,
+    user_id: Optional[str] = None,
+):
+    if user_id is None:
+        with jobs_lock:
+            user_id = (jobs.get(job_id) or {}).get("user_id")
     source_path = None
     downloaded_by_job = False
+    video_id: Optional[str] = None
+    current_stage = "downloading"
+    cp_data = dict(resume_checkpoint or {})
+    cp_files: list[dict] = list(cp_data.get("files") or [])
+    cp_completed_indices: set[int] = set(cp_data.get("completed_indices") or [])
+    created_slots: list[Optional[dict]] = []
+
+    def _check_stop():
+        if cancel_event and cancel_event.is_set():
+            raise RuntimeError("Job cancelled by user")
+        if pause_event and pause_event.is_set():
+            raise JobPausedError("Job paused by user")
 
     try:
+        _check_stop()
         update_job(
             job_id,
             status="downloading",
+            stage="downloading",
+            last_stage="downloading",
             progress=5,
-            message="Preparing folders",
+            message="Resuming job..." if resume_checkpoint else "Preparing folders",
         )
 
         download_folder = DOWNLOAD_DIR / safe_name(
@@ -1004,8 +832,11 @@ def process_job(job_id: str, request: ClipRequest, cancel_event: Optional[thread
         download_folder.mkdir(parents=True, exist_ok=True)
 
         is_ai_viral = (getattr(request, "slicing_mode", "fixed") == "ai_viral") or bool(getattr(request, "moments", None))
+        info: Optional[Dict[str, Any]] = None
 
-        if request.output_path and request.output_path.strip():
+        if cp_data.get("output_folder") and Path(cp_data["output_folder"]).exists():
+            output_folder = Path(cp_data["output_folder"])
+        elif request.output_path and request.output_path.strip():
             output_folder = Path(
                 os.path.expandvars(
                     os.path.expanduser(request.output_path.strip())
@@ -1026,12 +857,27 @@ def process_job(job_id: str, request: ClipRequest, cancel_event: Optional[thread
             ) / video_folder_name
 
         output_folder.mkdir(parents=True, exist_ok=True)
-        job_output_dirs[job_id] = output_folder
+        with jobs_lock:
+            job_output_dirs[job_id] = output_folder
 
         # --------------------------------------------------
         # Derive a stable, video-unique filename or reuse existing source
         # --------------------------------------------------
-        if request.source_file:
+        cp_source_str = cp_data.get("source_path")
+        cp_source_path = Path(cp_source_str) if cp_source_str else None
+        if cp_source_path and cp_source_path.is_file() and cp_source_path.stat().st_size > 0:
+            source_path = cp_source_path
+            video_id = cp_data.get("video_id") or extract_video_id(request.url or source_path.name)
+            downloaded_by_job = bool(cp_data.get("downloaded_by_job", False))
+            update_job(
+                job_id,
+                status="processing",
+                stage="downloading",
+                last_stage="downloading",
+                progress=35,
+                message=f"Resuming from checkpoint source: {source_path.name}",
+            )
+        elif request.source_file:
             source_path = find_file_in_dir(DOWNLOAD_DIR, request.source_file)
             if not source_path:
                 raise RuntimeError(f"Source file '{Path(request.source_file).name}' not found in downloads folder.")
@@ -1066,6 +912,7 @@ def process_job(job_id: str, request: ClipRequest, cancel_event: Optional[thread
                     job_id,
                     status="downloading",
                     stage="downloading",
+                    last_stage="downloading",
                     progress=10,
                     stage_progress=0,
                     message="Starting source video download...",
@@ -1075,6 +922,8 @@ def process_job(job_id: str, request: ClipRequest, cancel_event: Optional[thread
                 def dl_progress_hook(d):
                     if cancel_event and cancel_event.is_set():
                         raise RuntimeError("Download cancelled by user")
+                    if pause_event and pause_event.is_set():
+                        raise JobPausedError("Download paused by user")
                     if d.get("status") == "downloading":
                         total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
                         downloaded = d.get("downloaded_bytes") or 0
@@ -1143,19 +992,24 @@ def process_job(job_id: str, request: ClipRequest, cancel_event: Optional[thread
 
                 for dl_clients in client_candidates:
                     try:
-                        current_opts = get_yt_dlp_options(
+                        with yt_dlp_options_context(
                             extra_opts=base_dl_opts,
                             player_clients=dl_clients,
-                        )
-                        with yt_dlp.YoutubeDL(current_opts) as downloader:
-                            info = downloader.extract_info(
-                                request.url.strip(),
-                                download=True,
-                            )
-                            prepared_name = downloader.prepare_filename(info)
-                            download_success = True
-                            break
+                            user_id=user_id,
+                        ) as current_opts:
+                            with yt_dlp.YoutubeDL(current_opts) as downloader:
+                                info = downloader.extract_info(
+                                    request.url.strip(),
+                                    download=True,
+                                )
+                                prepared_name = downloader.prepare_filename(info)
+                                download_success = True
+                                break
                     except Exception as dl_err:
+                        if isinstance(dl_err, JobPausedError) or (pause_event and pause_event.is_set()):
+                            raise JobPausedError("Download paused by user") from dl_err
+                        if cancel_event and cancel_event.is_set():
+                            raise RuntimeError("Download cancelled by user") from dl_err
                         last_dl_error = dl_err
                         continue
 
@@ -1211,11 +1065,21 @@ def process_job(job_id: str, request: ClipRequest, cancel_event: Optional[thread
                     pass
                 output_folder = refined_folder
                 output_folder.mkdir(parents=True, exist_ok=True)
-                job_output_dirs[job_id] = output_folder
+                with jobs_lock:
+                    job_output_dirs[job_id] = output_folder
 
+        _update_job_checkpoint(
+            job_id,
+            source_path=str(source_path),
+            video_id=video_id,
+            output_folder=str(output_folder),
+            downloaded_by_job=downloaded_by_job,
+        )
+
+        _check_stop()
         update_job(
             job_id,
-            progress=18,
+            progress=36,
             message="Checking source video duration",
         )
 
@@ -1237,18 +1101,24 @@ def process_job(job_id: str, request: ClipRequest, cancel_event: Optional[thread
         available_seconds = end - start
 
         # Check if AI Viral Moments mode or explicit moments provided
-        eff_video_id = video_id if "video_id" in locals() and video_id else (source_path.stem if source_path else "")
+        eff_video_id = video_id or (source_path.stem if source_path else "")
         active_moments = None
 
-        if request.moments and len(request.moments) > 0:
+        if cp_data.get("active_moments"):
+            active_moments = cp_data["active_moments"]
+        elif request.moments and len(request.moments) > 0:
             active_moments = request.moments
         elif getattr(request, "slicing_mode", "fixed") == "ai_viral" and source_path:
+            current_stage = "viral_detect"
+            _check_stop()
             update_job(
                 job_id,
                 status="processing",
+                stage="viral_detect",
+                last_stage="viral_detect",
                 progress=36,
                 message="AI detecting viral hooks & retention moments with Groq Llama 3.3...",
-                files=[],
+                files=list(cp_files),
             )
             try:
                 from services.viral_moment_service import detect_viral_moments_for_video
@@ -1258,6 +1128,7 @@ def process_job(job_id: str, request: ClipRequest, cancel_event: Optional[thread
                     max_moments=request.max_clips
                 )
                 active_moments = viral_res.get("moments", [])
+                _update_job_checkpoint(job_id, active_moments=active_moments)
                 logger.info("Auto-detected %d viral moments for job %s", len(active_moments), job_id)
             except Exception as v_err:
                 logger.warning("Auto viral moment detection failed, falling back to interval slicing: %s", v_err)
@@ -1282,17 +1153,17 @@ def process_job(job_id: str, request: ClipRequest, cancel_event: Optional[thread
         font_path = find_windows_font()
         fontfile = escape_filter_path(font_path)
 
+        current_stage = "clipping"
+        _check_stop()
         update_job(
             job_id,
             status="processing",
+            stage="clipping",
+            last_stage="clipping",
             progress=38,
             message="Rendering preview clip" if request.is_preview else f"Generating {count} vertical clip(s)",
-            files=[],
+            files=list(cp_files),
         )
-
-        if cancel_event and cancel_event.is_set():
-            update_job(job_id, status="cancelled", progress=0, message="Job cancelled by user")
-            return
 
         from services.transcription_service import (
             get_stored_transcript,
@@ -1312,17 +1183,19 @@ def process_job(job_id: str, request: ClipRequest, cancel_event: Optional[thread
         # and burn_subtitles=True can render in a single FFmpeg pass without double re-encoding.
         sub_lang = (getattr(request, "subtitle_language", "hinglish") or "hinglish").lower()
         should_burn = bool(getattr(request, "burn_subtitles", False))
-
         if sub_lang == "english":
             parent_tr = get_stored_transcript(f"{eff_video_id}_en")
             if not parent_tr and source_path:
                 parent_tr = get_stored_transcript(f"{source_path.stem}_en")
             if should_burn and not (parent_tr and parent_tr.get("segments")) and get_groq_api_key():
+                current_stage = "transcribing"
+                _check_stop()
                 try:
                     update_job(
                         job_id,
                         status="processing",
                         stage="transcribing",
+                        last_stage="transcribing",
                         progress=37,
                         message="Translating source audio to English for single-pass subtitles...",
                         stage_msg="Translating source audio to English for single-pass subtitles...",
@@ -1335,11 +1208,14 @@ def process_job(job_id: str, request: ClipRequest, cancel_event: Optional[thread
             if not parent_tr and source_path:
                 parent_tr = get_stored_transcript(source_path.stem)
             if should_burn and not (parent_tr and parent_tr.get("segments")) and get_groq_api_key():
+                current_stage = "transcribing"
+                _check_stop()
                 try:
                     update_job(
                         job_id,
                         status="processing",
                         stage="transcribing",
+                        last_stage="transcribing",
                         progress=37,
                         message="Transcribing source audio once for fast single-pass subtitles...",
                         stage_msg="Transcribing source audio once for fast single-pass subtitles...",
@@ -1348,12 +1224,32 @@ def process_job(job_id: str, request: ClipRequest, cancel_event: Optional[thread
                 except Exception as tr_err:
                     logger.warning("Pre-clipping parent transcription failed (%s), will slice/transcribe per clip", tr_err)
 
+        current_stage = "clipping"
+        _check_stop()
+
         default_sub_styles = _normalize_job_sub_styles(getattr(request, "subtitle_style", None))
         max_words_per_screen = max(1, min(10, int(default_sub_styles.get("words_per_screen", 3) or 3)))
 
         source_has_audio = has_audio_stream(source_path)
 
         # Build clip specifications up front so workers can process clips concurrently
+        _generic_titles = {"my video", "untitled", "clip", "video", "viral highlights"}
+        _req_title = (request.title or "").strip()
+        _is_title_undefined = (not _req_title) or (_req_title.lower() in _generic_titles)
+        _shared_ai_title: str | None = None
+
+        if _is_title_undefined:
+            from services.viral_moment_service import generate_clip_title_with_ai
+            _context = (
+                request.video_title
+                or request.source_title
+                or (info.get("title") if isinstance(info, dict) else None)
+                or (source_path.stem if source_path else "")
+                or "Video Clip"
+            )
+            _clean_fallback = clean_source_video_title(str(_context))
+            _shared_ai_title = generate_clip_title_with_ai(str(_context), fallback_title=_clean_fallback)
+
         clip_specs = []
         for index in range(count):
             current_moment = active_moments[index] if active_moments and index < len(active_moments) else None
@@ -1361,17 +1257,39 @@ def process_job(job_id: str, request: ClipRequest, cancel_event: Optional[thread
                 clip_start = float(current_moment.get("start_time", start))
                 clip_end_val = float(current_moment.get("end_time", clip_start + request.clip_length))
                 clip_duration = min(clip_end_val - clip_start, 180.0)
-                raw_title = str(current_moment.get("headline") or request.title or "Viral Clip").strip()
+                moment_headline = str(current_moment.get("headline") or "").strip()
+                if moment_headline:
+                    raw_title = moment_headline
+                elif not _is_title_undefined:
+                    raw_title = _req_title
+                else:
+                    from services.viral_moment_service import generate_clip_title_with_ai
+                    _m_ctx = str(current_moment.get("summary") or current_moment.get("text") or "").strip()
+                    raw_title = (
+                        generate_clip_title_with_ai(_m_ctx, fallback_title=_shared_ai_title or "Viral Clip")
+                        if _m_ctx
+                        else (_shared_ai_title or "Viral Clip")
+                    )
             else:
                 clip_start = start + index * request.clip_length
                 if clip_start >= end:
                     break
                 clip_duration = min(request.clip_length, end - clip_start)
-                raw_title = (request.title or "").strip()
-                if not raw_title or raw_title.lower() in ("my video", "untitled", "clip", "video"):
-                    raw_title = clean_source_video_title(
-                        request.video_title or request.source_title or (source_path.stem if source_path else "") or "clip"
-                    )
+                if _is_title_undefined:
+                    _clip_text = ""
+                    if parent_tr and parent_tr.get("segments"):
+                        try:
+                            _cues = slice_transcript_for_clip(parent_tr, float(clip_start), float(clip_start + clip_duration))
+                            _clip_text = " ".join(str(c.get("text", "")).strip() for c in _cues if c.get("text")).strip()
+                        except Exception:
+                            _clip_text = ""
+                    if _clip_text:
+                        from services.viral_moment_service import generate_clip_title_with_ai
+                        raw_title = generate_clip_title_with_ai(_clip_text, fallback_title=_shared_ai_title or "Video Clip")
+                    else:
+                        raw_title = _shared_ai_title or "Video Clip"
+                else:
+                    raw_title = _req_title
             clip_specs.append((index, current_moment, clip_start, clip_duration, raw_title))
 
         actual_count = len(clip_specs)
@@ -1380,8 +1298,36 @@ def process_job(job_id: str, request: ClipRequest, cancel_event: Optional[thread
 
         clip_fractions = [0.0] * actual_count
         completed_flags = [False] * actual_count
-        created_slots: list[Optional[dict]] = [None] * actual_count
+        created_slots = [None] * actual_count
         progress_lock = threading.Lock()
+
+        # Restore previously completed clip slots when resuming/retrying
+        if cp_completed_indices or cp_files:
+            file_by_slot: dict[int, dict] = {}
+            file_by_name: dict[str, dict] = {}
+            for fe in cp_files:
+                if isinstance(fe, dict):
+                    if fe.get("slot_index") is not None:
+                        file_by_slot[int(fe["slot_index"])] = fe
+                    if fe.get("name"):
+                        file_by_name[fe["name"]] = fe
+            for idx_s, spec in enumerate(clip_specs):
+                _, current_moment_s, _, _, raw_title_s = spec
+                stem_base_s = re.sub(r"[_\-\s]*\{part\}", "", raw_title_s, flags=re.IGNORECASE).strip()
+                stem_base_s = re.sub(r"[_\-\s]+part[_\-\s]*$", "", stem_base_s, flags=re.IGNORECASE).strip()
+                safe_stem_s = safe_name(stem_base_s or "clip")
+                expected_name = f"{safe_stem_s} Viral {spec[0] + 1}.mp4" if current_moment_s else f"{safe_stem_s} Part {spec[0] + 1}.mp4"
+                expected_path = output_folder / expected_name
+                if idx_s in cp_completed_indices and expected_path.exists() and expected_path.stat().st_size > 0:
+                    completed_flags[idx_s] = True
+                    clip_fractions[idx_s] = 1.0
+                    rel_p = str(expected_path.relative_to(CLIPS_DIR)).replace("\\", "/") if expected_path.is_relative_to(CLIPS_DIR) else expected_name
+                    created_slots[idx_s] = file_by_slot.get(idx_s) or file_by_name.get(expected_name) or {
+                        "name": expected_name,
+                        "relative_path": rel_p,
+                        "url": f"/media/clips/{urllib.parse.quote(rel_p)}",
+                        "slot_index": idx_s,
+                    }
 
         def _append_overlay_filters(in_pad: str, title: str, part: str, out_prefix: str, title_x_expr: str, part_x_expr: str, title_y: int, part_y: int, title_size: int, part_size: int, title_color: str, part_color: str, title_box: str, part_box: str) -> tuple[str, str]:
             chains = []
@@ -1412,7 +1358,7 @@ def process_job(job_id: str, request: ClipRequest, cancel_event: Optional[thread
                 last = nxt
             return (";".join(chains), last)
 
-        def _build_base_916_chain(src_pad: str, out_pad: str, style_mode: str) -> str:
+        def _build_base_916_chain(src_pad: str, out_pad: str, style_mode: str, crop_x_norm: Optional[float] = None) -> str:
             if style_mode == "blur":
                 return (
                     f"[{src_pad}]split=2[{out_pad}_bg][{out_pad}_fg];"
@@ -1422,6 +1368,11 @@ def process_job(job_id: str, request: ClipRequest, cancel_event: Optional[thread
                     f"[{out_pad}_blur][{out_pad}_fgs]overlay=(W-w)/2:(H-h)/2,setsar=1[{out_pad}]"
                 )
             if style_mode == "crop":
+                if crop_x_norm is not None:
+                    return (
+                        f"[{src_pad}]scale=1080:1920:force_original_aspect_ratio=increase,"
+                        f"crop=1080:1920:max(0\\,min(iw-1080\\,iw*{crop_x_norm:.4f}-540)):(ih-1920)/2,setsar=1[{out_pad}]"
+                    )
                 return (
                     f"[{src_pad}]scale=1080:1920:force_original_aspect_ratio=increase,"
                     f"crop=1080:1920,setsar=1[{out_pad}]"
@@ -1470,9 +1421,10 @@ def process_job(job_id: str, request: ClipRequest, cancel_event: Optional[thread
             return cues_out
 
         def _process_single_clip_task(slot_idx: int, spec: tuple) -> None:
-            index, current_moment, clip_start, clip_duration, raw_title = spec
-            if cancel_event and cancel_event.is_set():
+            if completed_flags[slot_idx]:
                 return
+            _check_stop()
+            index, current_moment, clip_start, clip_duration, raw_title = spec
 
             has_part_in_title = bool(re.search(r"\{part\}", raw_title, re.IGNORECASE))
             if has_part_in_title:
@@ -1492,11 +1444,18 @@ def process_job(job_id: str, request: ClipRequest, cancel_event: Optional[thread
                 part = ""
             else:
                 title = formatted_title if request.show_title else ""
-                part_format_template = getattr(request, "part_format", None) or "Part {part}"
+                raw_part_fmt = getattr(request, "part_format", None) or "Part {part}/{total}"
+                if raw_part_fmt == "Part {part}":
+                    raw_part_fmt = "Part {part}/{total}"
                 if has_part_in_title:
                     part = ""
-                elif request.show_parts and not current_moment:
-                    part = part_format_template.replace("{part}", str(index + 1))
+                elif not current_moment:
+                    # Part-wise clipping: automatically add Part X/Total subheading in safe zone
+                    part = (
+                        raw_part_fmt
+                        .replace("{part}", str(index + 1))
+                        .replace("{total}", str(actual_count))
+                    )
                 elif request.show_parts and current_moment:
                     part = f"Viral #{index + 1}"
                 else:
@@ -1559,19 +1518,26 @@ def process_job(job_id: str, request: ClipRequest, cancel_event: Optional[thread
             cues_for_ass = pre_cues if (should_burn and pre_cues) else []
             if cues_for_ass or clip_overlays:
                 try:
-                    ass_temp_path = output_path.with_name(f"{output_path.stem}.{threading.get_ident()}.singlepass.ass")
+                    ass_temp_path = create_safe_temp_ass_path()
                     with open(ass_temp_path, "w", encoding="utf-8") as af:
                         af.write(build_ass_content(cues_for_ass, style=default_sub_styles, overlays=clip_overlays or None))
-                    esc_ass = str(ass_temp_path).replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
+                    esc_ass = escape_filter_path(ass_temp_path)
                     single_pass_ass_filter = f"ass='{esc_ass}'"
                 except Exception as ass_err:
                     logger.warning("Could not prepare single-pass ASS subtitles/overlays for %s: %s", filename, ass_err)
                     ass_temp_path = None
 
             bg_mode = (request.background_style or "blur").lower()
+            crop_x_norm: Optional[float] = None
+            if bg_mode == "crop" and getattr(request, "auto_reframe", True) and source_path:
+                try:
+                    from services.reframe_service import detect_speaker_crop_x
+                    crop_x_norm = detect_speaker_crop_x(source_path, start=clip_start, duration=clip_duration)
+                except Exception:
+                    crop_x_norm = None
 
             if hook_info:
-                parts = [_build_base_916_chain("0:v:0", "h_base", bg_mode)]
+                parts = [_build_base_916_chain("0:v:0", "h_base", bg_mode, crop_x_norm=crop_x_norm)]
                 h_last = "h_base"
                 if hook_info["badge"]:
                     safe_badge = escape_drawtext(hook_info["badge"])
@@ -1583,7 +1549,7 @@ def process_job(job_id: str, request: ClipRequest, cancel_event: Optional[thread
                     )
                     h_last = "h_t"
 
-                parts.append(_build_base_916_chain("1:v:0", "b_base", bg_mode))
+                parts.append(_build_base_916_chain("1:v:0", "b_base", bg_mode, crop_x_norm=crop_x_norm))
                 ov_chain, b_last = _append_overlay_filters(
                     "b_base", title, part, "b_", title_x_expr, part_x_expr,
                     title_y, part_y, title_size, part_size, title_color, part_color, title_box, part_box,
@@ -1624,7 +1590,7 @@ def process_job(job_id: str, request: ClipRequest, cancel_event: Optional[thread
                     c.extend(["-movflags", "+faststart", str(output_path)])
                     return c
             else:
-                parts = [_build_base_916_chain("0:v:0", "base", bg_mode)]
+                parts = [_build_base_916_chain("0:v:0", "base", bg_mode, crop_x_norm=crop_x_norm)]
                 ov_chain, last_pad = _append_overlay_filters(
                     "base", title, part, "", title_x_expr, part_x_expr,
                     title_y, part_y, title_size, part_size, title_color, part_color, title_box, part_box,
@@ -1653,6 +1619,8 @@ def process_job(job_id: str, request: ClipRequest, cancel_event: Optional[thread
                     return c
 
             def on_clip_progress(processed_secs: float, total_clip_secs: float):
+                if (cancel_event and cancel_event.is_set()) or (pause_event and pause_event.is_set()):
+                    return
                 if total_clip_secs > 0:
                     sub_pct = min(1.0, processed_secs / total_clip_secs)
                     with progress_lock:
@@ -1669,6 +1637,7 @@ def process_job(job_id: str, request: ClipRequest, cancel_event: Optional[thread
                         job_id,
                         status="processing",
                         stage="clipping",
+                        last_stage="clipping",
                         progress=min(96, max(38, overall_pct)),
                         stage_progress=clip_pct,
                         current_clip=min(actual_count, done_n + 1),
@@ -1686,7 +1655,16 @@ def process_job(job_id: str, request: ClipRequest, cancel_event: Optional[thread
                     total_duration=total_render_duration,
                     progress_callback=on_clip_progress,
                     cancel_event=cancel_event,
+                    pause_event=pause_event,
                 )
+            except (JobPausedError, Exception) as ff_err:
+                if (pause_event and pause_event.is_set()) or (cancel_event and cancel_event.is_set()) or isinstance(ff_err, JobPausedError):
+                    if output_path.exists():
+                        try:
+                            output_path.unlink(missing_ok=True)
+                        except Exception:
+                            pass
+                raise
             finally:
                 if ass_temp_path and ass_temp_path.exists():
                     try:
@@ -1767,23 +1745,27 @@ def process_job(job_id: str, request: ClipRequest, cancel_event: Optional[thread
                     raw_caption = " ".join([c.get("text", "").strip() for c in cues if c.get("text", "").strip()])
                     clip_meta["caption"] = clean_hallucinated_text(raw_caption)
 
-                    if should_burn and (not burned_in_single_pass or cues != pre_cues):
+                    if should_burn and not burned_in_single_pass:
+                        temp_burn = output_path.with_name(f"{output_path.stem}_burn_temp.mp4")
                         try:
                             from services.subtitle_service import burn_subtitles_to_clip
-                            temp_burn = output_path.with_name(f"{output_path.stem}_burn_temp.mp4")
                             burn_subtitles_to_clip(
                                 output_path,
                                 temp_burn,
                                 cues,
                                 default_sub_styles,
                                 overlays=None if overlays_burned_in_single_pass else (clip_overlays or None),
+                                cancel_event=cancel_event,
+                                pause_event=pause_event,
                             )
                             if temp_burn.exists() and temp_burn.stat().st_size > 0:
-                                output_path.unlink(missing_ok=True)
-                                temp_burn.rename(output_path)
+                                temp_burn.replace(output_path)
                                 clip_meta["subtitles_burned"] = True
                         except Exception as b_err:
                             logger.warning("Auto-burn fallback on %s failed: %s", filename, b_err)
+                        finally:
+                            if temp_burn.exists():
+                                temp_burn.unlink(missing_ok=True)
 
                 with open(meta_path, "w", encoding="utf-8") as f_meta:
                     json.dump(clip_meta, f_meta, indent=2)
@@ -1797,6 +1779,7 @@ def process_job(job_id: str, request: ClipRequest, cancel_event: Optional[thread
                 "name": filename,
                 "relative_path": rel_clip_path,
                 "url": f"/media/clips/{urllib.parse.quote(rel_clip_path)}",
+                "slot_index": slot_idx,
             }
 
             with progress_lock:
@@ -1806,12 +1789,15 @@ def process_job(job_id: str, request: ClipRequest, cancel_event: Optional[thread
                 done_n = sum(1 for f in completed_flags if f)
                 overall_pct = min(96, int(38 + (sum(clip_fractions) / max(actual_count, 1)) * 58))
                 snapshot_files = [item for item in created_slots if item is not None]
+                completed_idx_list = [idx_c for idx_c, flag in enumerate(completed_flags) if flag]
 
+            _update_job_checkpoint(job_id, completed_indices=completed_idx_list)
             update_job(
                 job_id,
                 files=snapshot_files,
                 progress=overall_pct,
                 stage="clipping",
+                last_stage="clipping",
                 stage_progress=100,
                 current_clip=done_n,
                 total_clips=actual_count,
@@ -1830,6 +1816,8 @@ def process_job(job_id: str, request: ClipRequest, cancel_event: Optional[thread
         if cancel_event and cancel_event.is_set():
             update_job(job_id, status="cancelled", message="Job cancelled by user", files=created_files)
             return
+        if pause_event and pause_event.is_set():
+            raise JobPausedError("Job paused by user")
 
         if not created_files:
             raise RuntimeError(
@@ -1898,6 +1886,10 @@ def process_job(job_id: str, request: ClipRequest, cancel_event: Optional[thread
         update_job(
             job_id,
             status="completed",
+            stage="completed",
+            last_stage="completed",
+            failed_stage=None,
+            error=None,
             progress=100,
             message=completion_msg,
             files=created_files,
@@ -1905,20 +1897,53 @@ def process_job(job_id: str, request: ClipRequest, cancel_event: Optional[thread
             **auto_meta,
         )
 
+    except JobPausedError:
+        created_files = [item for item in created_slots if item is not None]
+        update_job(
+            job_id,
+            _force_transition=True,
+            status="paused",
+            stage=current_stage,
+            last_stage=current_stage,
+            message=f"Paused at {current_stage} stage",
+            files=created_files,
+        )
     except Exception as error:
+        created_files = [item for item in created_slots if item is not None]
         err_str = str(error).lower()
         if (cancel_event and cancel_event.is_set()) or "cancelled" in err_str:
             update_job(
                 job_id,
+                _force_transition=True,
                 status="cancelled",
                 message="Job was cancelled by user",
+                files=created_files,
+            )
+        elif pause_event and pause_event.is_set():
+            update_job(
+                job_id,
+                _force_transition=True,
+                status="paused",
+                stage=current_stage,
+                last_stage=current_stage,
+                message=f"Paused at {current_stage} stage",
+                files=created_files,
             )
         else:
             update_job(
                 job_id,
                 status="failed",
-                message=str(error)[:4000],
+                stage=current_stage,
+                last_stage=current_stage,
+                failed_stage=current_stage,
+                error=str(error)[:4000],
+                message=f"Failed at {current_stage}: {str(error)[:300]}",
+                files=created_files,
             )
+    finally:
+        with jobs_lock:
+            job_cancel_events.pop(job_id, None)
+            job_pause_events.pop(job_id, None)
 
 
 # --------------------------------------------------
@@ -1944,29 +1969,6 @@ def home():
 @app.get("/health")
 def health():
     return {"status": "ok"}
-
-
-class CookieUploadRequest(BaseModel):
-    cookies: str
-
-
-@app.get("/api/youtube/cookies/status")
-def youtube_cookies_status_endpoint():
-    """Return status of YouTube cookies authentication for yt-dlp."""
-    return get_cookies_status()
-
-
-@app.post("/api/youtube/cookies")
-def youtube_cookies_upload_endpoint(payload: CookieUploadRequest):
-    """Save raw Netscape cookies text directly to ClipForge storage."""
-    if not payload.cookies.strip():
-        raise HTTPException(status_code=400, detail="Cookies content cannot be empty.")
-    save_cookies_text(payload.cookies)
-    return {
-        "success": True,
-        "message": "YouTube cookies saved successfully.",
-        "status": get_cookies_status()
-    }
 
 
 @app.get("/api/cache-check")
@@ -2003,7 +2005,7 @@ def _resolve_local_download_from_input(raw_url: str) -> Path | None:
 
 
 @app.get("/api/preview")
-def preview_video(url: str):
+def preview_video(url: str, authorization: Optional[str] = Header(None)):
     local_file = _resolve_local_download_from_input(url)
     if local_file:
         info_data = get_download_file_info(local_file.name)
@@ -2021,6 +2023,8 @@ def preview_video(url: str):
         }
 
     check_url(url)
+    user = get_current_user_optional(authorization)
+    user_id = user["id"] if user else None
 
     # Try client chains in order of reliability to avoid bot check challenges
     client_chains = [
@@ -2037,14 +2041,15 @@ def preview_video(url: str):
 
     for clients in client_chains:
         try:
-            ydl_opts = get_yt_dlp_options(
+            with yt_dlp_options_context(
                 extra_opts={"skip_download": True},
                 player_clients=clients,
-            )
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                info = ydl.extract_info(url.strip(), download=False)
-                if info and info.get("title"):
-                    break
+                user_id=user_id,
+            ) as ydl_opts:
+                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                    info = ydl.extract_info(url.strip(), download=False)
+                    if info and info.get("title"):
+                        break
         except Exception as error:
             last_error = error
             continue
@@ -2101,7 +2106,10 @@ def create_job(request: ClipRequest, authorization: Optional[str] = Header(None)
 
     job_id = uuid.uuid4().hex
     cancel_event = threading.Event()
-    job_cancel_events[job_id] = cancel_event
+    pause_event = threading.Event()
+    with jobs_lock:
+        job_cancel_events[job_id] = cancel_event
+        job_pause_events[job_id] = pause_event
 
     now = datetime.datetime.now(datetime.timezone.utc).isoformat()
     job_doc = {
@@ -2109,11 +2117,24 @@ def create_job(request: ClipRequest, authorization: Optional[str] = Header(None)
         "job_id": job_id,
         "user_id": user_id,
         "status": "queued",
+        "stage": "queued",
+        "last_stage": "queued",
+        "failed_stage": None,
         "progress": 0,
         "message": "Waiting to start",
+        "stage_msg": "Waiting to start",
         "files": [],
+        "checkpoint": {
+            "source_path": None,
+            "video_id": None,
+            "output_folder": None,
+            "downloaded_by_job": False,
+            "active_moments": None,
+            "completed_indices": [],
+        },
         "created_at": now,
         "updated_at": now,
+        "full_request": request.model_dump(),
         "request": {
             "title": request.title,
             "url": request.url,
@@ -2147,7 +2168,7 @@ def create_job(request: ClipRequest, authorization: Optional[str] = Header(None)
 
     thread = threading.Thread(
         target=process_job,
-        args=(job_id, request, cancel_event),
+        args=(job_id, request, cancel_event, pause_event),
         daemon=True,
     )
     thread.start()
@@ -2200,6 +2221,8 @@ def cancel_job_endpoint(job_id: str):
         job = jobs.get(job_id)
         if not job and db.is_db_connected():
             job = db.db_get_job(job_id)
+            if job:
+                jobs[job_id] = job
 
         if not job:
             raise HTTPException(status_code=404, detail="Job not found")
@@ -2208,7 +2231,7 @@ def cancel_job_endpoint(job_id: str):
             return {
                 "success": True,
                 "message": f"Job is already {job.get('status')}",
-                "job": job,
+                "job": dict(job),
             }
 
         # Signal cancellation event
@@ -2216,18 +2239,141 @@ def cancel_job_endpoint(job_id: str):
         if ev:
             ev.set()
 
-        update_job(
-            job_id,
-            status="cancelled",
-            message="Job was cancelled by user",
-        )
+    update_job(
+        job_id,
+        _force_transition=True,
+        status="cancelled",
+        message="Job was cancelled by user",
+    )
 
-        updated_job = jobs.get(job_id) or job
-        return {
-            "success": True,
-            "message": "Job cancelled successfully",
-            "job": updated_job,
-        }
+    with jobs_lock:
+        updated_job = dict(jobs.get(job_id) or job)
+    return {
+        "success": True,
+        "message": "Job cancelled successfully",
+        "job": updated_job,
+    }
+
+
+def _reconstruct_clip_request(job: dict) -> ClipRequest:
+    """Rebuild a ClipRequest from stored full_request or summary request metadata."""
+    raw = job.get("full_request") or job.get("request") or {}
+    clean = {k: v for k, v in raw.items() if k in ClipRequest.model_fields}
+    if not clean.get("url") and not clean.get("source_file"):
+        if job.get("url"):
+            clean["url"] = job["url"]
+    return ClipRequest(**clean)
+
+
+def _resume_or_retry_video_job(job_id: str, allowed_statuses: tuple[str, ...], action_label: str) -> dict:
+    """Shared handler to resume a paused job or retry a failed job from its last stage."""
+    with jobs_lock:
+        job = jobs.get(job_id)
+        if not job and db.is_db_connected():
+            job = db.db_get_job(job_id)
+            if job:
+                jobs[job_id] = job
+
+        if not job:
+            raise HTTPException(status_code=404, detail="Job not found")
+
+        cur_status = job.get("status")
+        if cur_status not in allowed_statuses:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Cannot {action_label} job in '{cur_status}' state",
+            )
+
+        request = _reconstruct_clip_request(job)
+        cp = dict(job.get("checkpoint") or {})
+        cp["files"] = list(job.get("files") or [])
+        last_stage = job.get("failed_stage") or job.get("last_stage") or job.get("stage") or "queued"
+
+        cancel_event = threading.Event()
+        pause_event = threading.Event()
+        job_cancel_events[job_id] = cancel_event
+        job_pause_events[job_id] = pause_event
+
+    resume_msg = f"{action_label.capitalize()}ing from '{last_stage}' stage..."
+    update_job(
+        job_id,
+        _force_transition=True,
+        status="processing" if last_stage not in ("queued", "downloading") else "downloading",
+        stage=last_stage,
+        failed_stage=None,
+        error=None,
+        message=resume_msg,
+        stage_msg=resume_msg,
+    )
+
+    thread = threading.Thread(
+        target=process_job,
+        args=(job_id, request, cancel_event, pause_event, cp),
+        daemon=True,
+    )
+    thread.start()
+
+    with jobs_lock:
+        updated_job = dict(jobs.get(job_id) or job)
+    return {
+        "success": True,
+        "message": resume_msg,
+        "job": updated_job,
+    }
+
+
+@app.post("/api/jobs/{job_id}/pause")
+def pause_job_endpoint(job_id: str):
+    """Cooperatively pause an active video processing job at its current stage."""
+    with jobs_lock:
+        job = jobs.get(job_id)
+        if not job and db.is_db_connected():
+            job = db.db_get_job(job_id)
+            if job:
+                jobs[job_id] = job
+
+        if not job:
+            raise HTTPException(status_code=404, detail="Job not found")
+
+        cur_status = job.get("status")
+        if cur_status == "paused":
+            return {"success": True, "message": "Job is already paused", "job": dict(job)}
+        if cur_status in ("completed", "failed", "error", "cancelled"):
+            raise HTTPException(status_code=400, detail=f"Cannot pause job in '{cur_status}' state")
+
+        ev = job_pause_events.get(job_id)
+        if ev:
+            ev.set()
+        last_stage = job.get("last_stage") or job.get("stage") or cur_status or "processing"
+
+    update_job(
+        job_id,
+        _force_transition=True,
+        status="paused",
+        stage=last_stage,
+        last_stage=last_stage,
+        message=f"Paused at {last_stage} stage",
+    )
+
+    with jobs_lock:
+        updated_job = dict(jobs.get(job_id) or job)
+    return {
+        "success": True,
+        "message": f"Job paused at {last_stage} stage",
+        "job": updated_job,
+    }
+
+
+@app.post("/api/jobs/{job_id}/resume")
+def resume_job_endpoint(job_id: str):
+    """Resume a paused video processing job from its last checkpointed stage."""
+    return _resume_or_retry_video_job(job_id, ("paused",), "resume")
+
+
+@app.post("/api/jobs/{job_id}/retry")
+def retry_job_endpoint(job_id: str):
+    """Retry a failed video processing job starting from the last stage where it failed."""
+    return _resume_or_retry_video_job(job_id, ("failed", "error", "paused"), "retry")
 
 
 @app.delete("/api/jobs/{job_id}")
@@ -2239,6 +2385,7 @@ def delete_job_endpoint(job_id: str, authorization: Optional[str] = Header(None)
     with jobs_lock:
         jobs.pop(job_id, None)
         job_cancel_events.pop(job_id, None)
+        job_pause_events.pop(job_id, None)
 
     deleted = False
     if db.is_db_connected():
@@ -2356,6 +2503,17 @@ def serve_clip_media(filename: str):
     )
 
 
+def _is_ignored_clip_filename(name: str, existing_names_lower: set[str] | None = None) -> bool:
+    if is_ignored_clip_filename(name):
+        return True
+    lower = name.lower()
+    if lower.endswith("_subtitled.mp4") and existing_names_lower is not None:
+        base_name = f"{lower[:-len('_subtitled.mp4')]}.mp4"
+        if base_name in existing_names_lower:
+            return True
+    return False
+
+
 @app.get("/api/clips")
 def list_available_clips():
     """List all available generated clips grouped by video title and folder."""
@@ -2363,8 +2521,8 @@ def list_available_clips():
     groups_dict = {}
 
     # Load publish history to map published status
-    from storage import read_json, HISTORY_FILE
-    history_records = read_json(HISTORY_FILE, {"records": []}).get("records", [])
+    from publisher.history import get_publish_history
+    history_records = get_publish_history()
     published_map = {}
     for record in history_records:
         c_name = record.get("clip_name")
@@ -2377,24 +2535,37 @@ def list_available_clips():
                 published_map[Path(c_path).name] = success_targets
 
     if CLIPS_DIR.exists():
-        for file in sorted(CLIPS_DIR.glob("**/*.mp4"), key=lambda f: f.stat().st_mtime, reverse=True):
-            if file.name.endswith("_temp_burn.mp4") or file.name.endswith(".raw.mp4") or file.name.endswith("_raw.mp4"):
-                continue
+        # Single-pass directory walk with single stat per mp4 file
+        raw_entries: list[tuple[Path, os.stat_result]] = []
+        for root, _, filenames in os.walk(CLIPS_DIR):
+            names_lower = {f.lower() for f in filenames}
+            for fname in filenames:
+                if not fname.lower().endswith(".mp4") or _is_ignored_clip_filename(fname, names_lower):
+                    continue
+                fpath = Path(root) / fname
+                try:
+                    raw_entries.append((fpath, fpath.stat()))
+                except OSError:
+                    continue
+
+        raw_entries.sort(key=lambda item: item[1].st_mtime, reverse=True)
+
+        # First pass: read .meta.json and collect files missing duration for parallel probing
+        parsed_entries = []
+        needs_probe: list[tuple[int, Path, os.stat_result]] = []
+        for file, stat in raw_entries:
             try:
-                stat = file.stat()
                 rel_path = str(file.relative_to(CLIPS_DIR)).replace("\\", "/")
                 parent_folder = file.parent
                 folder_name = parent_folder.name if parent_folder != CLIPS_DIR and parent_folder != (CLIPS_DIR / "my_clips") else "General"
                 folder_rel = str(parent_folder.relative_to(CLIPS_DIR)).replace("\\", "/") if parent_folder != CLIPS_DIR else "my_clips"
 
-                # Subtitles
                 has_subtitles = (
                     file.with_name(f"{file.name}.subtitles.json").exists()
                     or file.with_name(f"{file.stem}.subtitles.json").exists()
                     or "_subtitled" in file.stem
                 )
 
-                # Duration & Metadata
                 duration = 0.0
                 meta_data = {}
                 meta_file = file.with_name(f"{file.name}.meta.json")
@@ -2402,7 +2573,6 @@ def list_available_clips():
                     meta_file = file.with_name(f"{file.stem}.meta.json")
                 if meta_file.exists():
                     try:
-                        import json
                         with open(meta_file, "r", encoding="utf-8") as f_meta:
                             meta_data = json.load(f_meta)
                             duration = float(meta_data.get("duration", 0.0))
@@ -2411,93 +2581,117 @@ def list_available_clips():
                     except Exception:
                         pass
 
+                idx = len(parsed_entries)
                 if duration <= 0:
-                    duration = get_video_duration_cached(file) or 30.0
+                    needs_probe.append((idx, file, stat))
 
-                mins = int(duration // 60)
-                secs = int(duration % 60)
-                duration_str = f"{mins}:{secs:02d}"
-
-                stem = file.stem
-                part_match = (
-                    re.search(r"part[_\s\-]*(\d+)", stem, re.IGNORECASE)
-                    or re.search(r"viral[_\s\-]*#?(\d+)", stem, re.IGNORECASE)
-                    or re.search(r"[_\s\-](\d+)$", stem)
-                    or re.search(r"(\d+)$", stem)
-                )
-                part_num = int(part_match.group(1)) if part_match else 1
-                part_label = f"Part {part_num}" if part_match else ""
-
-                clean_title = f"{folder_name} - Part {part_num}" if (part_match and folder_name != "General") else stem
-                meta_caption = (meta_data.get("caption") or meta_data.get("description") or "").strip()
-                default_caption = f"Best Highlights of {folder_name} | part - {part_num} #viral #reels #shorts #trending" if folder_name != "General" else f"{stem} #viral #reels #shorts"
-                caption = meta_caption if meta_caption else default_caption
-
-                dt = datetime.datetime.fromtimestamp(stat.st_mtime)
-                date_str = dt.strftime("%b %d, %Y")
-
-                pub_targets = published_map.get(file.name) or published_map.get(stem)
-                is_published = bool(pub_targets)
-                publish_platforms = [t.get("account_alias") or t.get("platform") for t in (pub_targets or [])]
-                publish_url = pub_targets[0].get("url") if pub_targets else None
-
-                encoded_rel = urllib.parse.quote(rel_path)
-                url = f"/media/clips/{encoded_rel}"
-                has_disk_thumb = file.with_name(f"{file.stem}.thumb.jpg").exists()
-                thumb_url = f"/media/clip-thumbs/{encoded_rel}" if has_disk_thumb else ""
-
-                clip_data = {
-                    "id": file.name,
-                    "name": file.name,
-                    "filename": file.name,
-                    "relative_path": rel_path,
+                parsed_entries.append({
+                    "file": file,
+                    "stat": stat,
+                    "rel_path": rel_path,
                     "folder_name": folder_name,
-                    "folder_path": folder_rel,
-                    "folder_title": folder_name,
-                    "url": url,
-                    "thumbnail_url": thumb_url,
-                    "thumb_url": thumb_url,
-                    "clean_title": clean_title,
-                    "title": clean_title,
-                    "description": caption,
-                    "part_number": part_num,
-                    "part_label": part_label,
-                    "duration": duration,
-                    "duration_formatted": duration_str,
-                    "size_mb": round(stat.st_size / (1024 * 1024), 2),
-                    "size_bytes": stat.st_size,
-                    "modified": stat.st_mtime,
-                    "formatted_date": date_str,
+                    "folder_rel": folder_rel,
                     "has_subtitles": has_subtitles,
-                    "is_published": is_published,
-                    "publish_platforms": publish_platforms,
-                    "publish_url": publish_url,
-                    "views": 0,
-                    "comments": 0,
-                }
-                all_clips.append(clip_data)
-
-                if folder_rel not in groups_dict:
-                    groups_dict[folder_rel] = {
-                        "folder_name": folder_name,
-                        "folder_path": folder_rel,
-                        "title": folder_name,
-                        "clips": [],
-                        "clip_count": 0,
-                        "total_size_mb": 0.0,
-                        "modified": stat.st_mtime,
-                        "formatted_date": date_str,
-                        "thumbnail_url": thumb_url,
-                    }
-                groups_dict[folder_rel]["clips"].append(clip_data)
-                groups_dict[folder_rel]["clip_count"] += 1
-                groups_dict[folder_rel]["total_size_mb"] = round(groups_dict[folder_rel]["total_size_mb"] + clip_data["size_mb"], 2)
-                if stat.st_mtime > groups_dict[folder_rel]["modified"]:
-                    groups_dict[folder_rel]["modified"] = stat.st_mtime
-                    groups_dict[folder_rel]["formatted_date"] = date_str
-
+                    "duration": duration,
+                    "meta_data": meta_data,
+                })
             except Exception as e:
                 logger.warning("Error processing clip %s: %s", file, e)
+
+        if needs_probe:
+            with ThreadPoolExecutor(max_workers=min(4, len(needs_probe))) as probe_pool:
+                probed = list(probe_pool.map(lambda it: get_video_duration_cached(it[1], it[2]), needs_probe))
+            for (idx, _, _), dur in zip(needs_probe, probed):
+                parsed_entries[idx]["duration"] = dur or 30.0
+
+        for entry in parsed_entries:
+            file = entry["file"]
+            stat = entry["stat"]
+            rel_path = entry["rel_path"]
+            folder_name = entry["folder_name"]
+            folder_rel = entry["folder_rel"]
+            has_subtitles = entry["has_subtitles"]
+            duration = entry["duration"] or 30.0
+            meta_data = entry["meta_data"]
+
+            mins = int(duration // 60)
+            secs = int(duration % 60)
+            duration_str = f"{mins}:{secs:02d}"
+
+            stem = file.stem
+            has_part_flag, part_num, _ = extract_part_number(file.name)
+            part_match = (has_part_flag == 0)
+            if not part_match:
+                part_num = 1
+            part_label = f"Part {part_num}" if part_match else ""
+
+            clean_title = f"{folder_name} - Part {part_num}" if (part_match and folder_name != "General") else stem
+            meta_caption = (meta_data.get("caption") or meta_data.get("description") or "").strip()
+            default_caption = f"Best Highlights of {folder_name} | part - {part_num} #viral #reels #shorts #trending" if folder_name != "General" else f"{stem} #viral #reels #shorts"
+            caption = meta_caption if meta_caption else default_caption
+
+            dt = datetime.datetime.fromtimestamp(stat.st_mtime)
+            date_str = dt.strftime("%b %d, %Y")
+
+            pub_targets = published_map.get(file.name) or published_map.get(stem)
+            is_published = bool(pub_targets)
+            publish_platforms = [t.get("account_alias") or t.get("platform") for t in (pub_targets or [])]
+            publish_url = pub_targets[0].get("url") if pub_targets else None
+
+            encoded_rel = urllib.parse.quote(rel_path)
+            url = f"/media/clips/{encoded_rel}"
+            has_disk_thumb = file.with_name(f"{file.stem}.thumb.jpg").exists()
+            thumb_url = f"/media/clip-thumbs/{encoded_rel}" if has_disk_thumb else ""
+
+            clip_data = {
+                "id": file.name,
+                "name": file.name,
+                "filename": file.name,
+                "relative_path": rel_path,
+                "folder_name": folder_name,
+                "folder_path": folder_rel,
+                "folder_title": folder_name,
+                "url": url,
+                "thumbnail_url": thumb_url,
+                "thumb_url": thumb_url,
+                "clean_title": clean_title,
+                "title": clean_title,
+                "description": caption,
+                "part_number": part_num,
+                "part_label": part_label,
+                "duration": duration,
+                "duration_formatted": duration_str,
+                "size_mb": round(stat.st_size / (1024 * 1024), 2),
+                "size_bytes": stat.st_size,
+                "modified": stat.st_mtime,
+                "formatted_date": date_str,
+                "has_subtitles": has_subtitles,
+                "is_published": is_published,
+                "publish_platforms": publish_platforms,
+                "publish_url": publish_url,
+                "views": 0,
+                "comments": 0,
+            }
+            all_clips.append(clip_data)
+
+            if folder_rel not in groups_dict:
+                groups_dict[folder_rel] = {
+                    "folder_name": folder_name,
+                    "folder_path": folder_rel,
+                    "title": folder_name,
+                    "clips": [],
+                    "clip_count": 0,
+                    "total_size_mb": 0.0,
+                    "modified": stat.st_mtime,
+                    "formatted_date": date_str,
+                    "thumbnail_url": thumb_url,
+                }
+            groups_dict[folder_rel]["clips"].append(clip_data)
+            groups_dict[folder_rel]["clip_count"] += 1
+            groups_dict[folder_rel]["total_size_mb"] = round(groups_dict[folder_rel]["total_size_mb"] + clip_data["size_mb"], 2)
+            if stat.st_mtime > groups_dict[folder_rel]["modified"]:
+                groups_dict[folder_rel]["modified"] = stat.st_mtime
+                groups_dict[folder_rel]["formatted_date"] = date_str
 
     groups_list = list(groups_dict.values())
     for grp in groups_list:
@@ -2508,8 +2702,8 @@ def list_available_clips():
     groups_list.sort(key=lambda g: g["modified"], reverse=True)
 
     # Sort all_clips naturally by folder recency and ascending part_number within each folder
-    folder_mtimes = {g["folder_name"]: g["modified"] for g in groups_list}
-    all_clips.sort(key=lambda c: (-folder_mtimes.get(c["folder_name"], 0), c["part_number"], c["name"]))
+    folder_mtimes = {g["folder_path"]: g["modified"] for g in groups_list}
+    all_clips.sort(key=lambda c: (-folder_mtimes.get(c["folder_path"], 0), c["part_number"], c["name"]))
 
     return {
         "clips": all_clips,
@@ -2617,74 +2811,77 @@ def get_download_file_info(filename: str):
     }
 
 
-_video_duration_cache: dict[tuple[str, float, int], float] = {}
-
-def get_video_duration_cached(path: Path) -> float:
-    """Probe and cache video duration using ffprobe."""
-    try:
-        stat = path.stat()
-        cache_key = (str(path.resolve()), stat.st_mtime, stat.st_size)
-        if cache_key in _video_duration_cache:
-            return _video_duration_cache[cache_key]
-        dur = probe_duration(path)
-        if dur and dur > 0:
-            _video_duration_cache[cache_key] = dur
-            return dur
-    except Exception:
-        pass
-    return 0.0
-
-
-def _scan_directory_files(directory: Path, allowed_extensions: set[str] | None = None):
+def _scan_directory_files(
+    directory: Path,
+    allowed_extensions: set[str] | None = None,
+    exclude_ignored_clips: bool = False,
+):
     files = []
     total_bytes = 0
-    if directory.exists():
-        for path in sorted(directory.glob("**/*"), key=lambda p: p.stat().st_mtime if p.is_file() else 0, reverse=True):
-            if path.is_file():
-                if allowed_extensions and path.suffix.lower() not in allowed_extensions:
-                    continue
-                try:
-                    stat = path.stat()
-                    size_bytes = stat.st_size
-                    total_bytes += size_bytes
-                    rel = str(path.relative_to(directory)).replace("\\", "/")
-                    vid_match = re.search(r"\[([a-zA-Z0-9_-]{11})\]", path.stem)
-                    video_id = vid_match.group(1) if vid_match else None
-                    clean_title = re.sub(r"\s*\[[a-zA-Z0-9_-]{11}\]", "", path.stem).replace("_", " ").strip()
-                    display_title = clean_title or path.stem
+    if not directory.exists():
+        return files, total_bytes
 
-                    duration = 0.0
-                    duration_formatted = ""
-                    if path.suffix.lower() in {".mp4", ".mkv", ".webm", ".mov"}:
-                        duration = get_video_duration_cached(path)
-                        if duration > 0:
-                            mins = int(duration // 60)
-                            secs = int(duration % 60)
-                            hours = mins // 60
-                            mins = mins % 60
-                            duration_formatted = f"{hours}:{mins:02d}:{secs:02d}" if hours > 0 else f"{mins:02d}:{secs:02d}"
+    entries: list[tuple[Path, os.stat_result]] = []
+    for root, _, filenames in os.walk(directory):
+        names_lower = {f.lower() for f in filenames}
+        for fname in filenames:
+            path = Path(root) / fname
+            if allowed_extensions and path.suffix.lower() not in allowed_extensions:
+                continue
+            if exclude_ignored_clips and _is_ignored_clip_filename(fname, names_lower):
+                continue
+            try:
+                stat = path.stat()
+                total_bytes += stat.st_size
+                entries.append((path, stat))
+            except OSError:
+                continue
 
-                    thumb = f"https://i.ytimg.com/vi/{video_id}/mqdefault.jpg" if video_id else None
+    entries.sort(key=lambda item: item[1].st_mtime, reverse=True)
 
-                    files.append({
-                        "name": path.name,
-                        "filename": path.name,
-                        "title": display_title,
-                        "clean_title": display_title,
-                        "relative_path": rel,
-                        "size_mb": round(size_bytes / (1024 * 1024), 2),
-                        "size_bytes": size_bytes,
-                        "duration": round(duration, 2),
-                        "duration_formatted": duration_formatted,
-                        "modified": stat.st_mtime,
-                        "video_id": video_id,
-                        "thumbnail": thumb,
-                        "thumb_url": thumb,
-                        "youtube_url": f"https://www.youtube.com/watch?v={video_id}" if video_id else None,
-                        "url": f"/media/downloads/{urllib.parse.quote(path.name)}",
-                    })
-                except Exception:
-                    pass
+    needs_probe: list[tuple[int, Path, os.stat_result]] = []
+    for path, stat in entries:
+        try:
+            size_bytes = stat.st_size
+            rel = str(path.relative_to(directory)).replace("\\", "/")
+            vid_match = re.search(r"\[([a-zA-Z0-9_-]{11})\]", path.stem)
+            video_id = vid_match.group(1) if vid_match else None
+            clean_title = re.sub(r"\s*\[[a-zA-Z0-9_-]{11}\]", "", path.stem).replace("_", " ").strip()
+            display_title = clean_title or path.stem
+            thumb = f"https://i.ytimg.com/vi/{video_id}/mqdefault.jpg" if video_id else None
+
+            idx = len(files)
+            if path.suffix.lower() in VIDEO_EXTENSIONS:
+                needs_probe.append((idx, path, stat))
+
+            files.append({
+                "name": path.name,
+                "filename": path.name,
+                "title": display_title,
+                "clean_title": display_title,
+                "relative_path": rel,
+                "size_mb": round(size_bytes / (1024 * 1024), 2),
+                "size_bytes": size_bytes,
+                "duration": 0.0,
+                "duration_formatted": "",
+                "modified": stat.st_mtime,
+                "video_id": video_id,
+                "thumbnail": thumb,
+                "thumb_url": thumb,
+                "youtube_url": f"https://www.youtube.com/watch?v={video_id}" if video_id else None,
+                "url": f"/media/downloads/{urllib.parse.quote(path.name)}",
+            })
+        except Exception:
+            pass
+
+    if needs_probe:
+        with ThreadPoolExecutor(max_workers=min(4, len(needs_probe))) as probe_pool:
+            durations = list(probe_pool.map(lambda it: get_video_duration_cached(it[1], it[2]), needs_probe))
+        for (idx, _, _), duration in zip(needs_probe, durations):
+            if duration > 0:
+                files[idx]["duration"] = round(duration, 2)
+                files[idx]["duration_formatted"] = format_duration(duration)
+
     return files, total_bytes
 
 
@@ -2692,7 +2889,11 @@ def _scan_directory_files(directory: Path, allowed_extensions: set[str] | None =
 def get_media_storage():
     """Return storage metrics and list of all downloaded videos and generated clips."""
     downloads, dl_bytes = _scan_directory_files(DOWNLOAD_DIR, allowed_extensions={".mp4", ".mkv", ".webm"})
-    clips, clip_bytes = _scan_directory_files(CLIPS_DIR, allowed_extensions={".mp4", ".mkv", ".webm"})
+    clips, clip_bytes = _scan_directory_files(
+        CLIPS_DIR,
+        allowed_extensions={".mp4", ".mkv", ".webm"},
+        exclude_ignored_clips=True,
+    )
     for d in downloads:
         d["url"] = f"/media/downloads/{urllib.parse.quote(d['name'])}"
         d["filename"] = d["name"]
@@ -2858,13 +3059,15 @@ def delete_clip_folder(folder_path: str | None = None, folder: str | None = None
     if not raw_folder:
         raise HTTPException(status_code=400, detail="Missing 'folder_path' query parameter.")
     unquoted = urllib.parse.unquote(raw_folder).replace("\\", "/").strip("/")
-    target_dir = CLIPS_DIR / unquoted
-    if not target_dir.exists() or not target_dir.is_dir():
+    target_dir = resolve_safe_subpath(CLIPS_DIR, unquoted)
+    if not target_dir or not target_dir.is_dir():
         safe_target = Path(unquoted).name
-        candidates = [d for d in CLIPS_DIR.glob(f"**/{safe_target}") if d.is_dir()]
-        if candidates:
-            target_dir = candidates[0]
-        else:
+        target_dir = None
+        if safe_target and safe_target not in (".", ".."):
+            candidates = [d for d in CLIPS_DIR.glob(f"**/{safe_target}") if d.is_dir()]
+            if candidates:
+                target_dir = candidates[0]
+        if not target_dir:
             raise HTTPException(status_code=404, detail=f"Clip folder '{unquoted}' not found")
 
     # Safety checks

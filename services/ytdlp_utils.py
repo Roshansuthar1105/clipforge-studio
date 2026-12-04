@@ -1,49 +1,274 @@
 """
-services/ytdlp_utils.py — Unified yt-dlp downloader configuration and cookie management.
-Handles YouTube bot check bypasses, deployment environment variables, and Netscape cookie files.
+services/ytdlp_utils.py — Unified yt-dlp downloader configuration and per-user encrypted cookie management.
+Handles YouTube bot check bypasses, deployment environment variables, MongoDB encrypted persistence,
+and Netscape cookie normalization/validation.
 """
 
 from __future__ import annotations
 
 import os
 import re
+import json
+import time
 import base64
+import hashlib
 import shutil
 import logging
+import tempfile
+import datetime
 import http.cookiejar
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Optional, Dict, Any, List
+from typing import Optional, Dict, Any, List, Iterator
+from urllib.parse import urlparse
+
+from cryptography.fernet import Fernet, InvalidToken
+import yt_dlp
+
+import db
 
 logger = logging.getLogger("clipforge.ytdlp")
 
 APP_DIR = Path(__file__).resolve().parent.parent
 BASE_DIR = Path(os.getenv("DATA_DIR", str(APP_DIR / "data"))).resolve()
 DEFAULT_COOKIES_FILE = BASE_DIR / "cookies.txt"
+USER_COOKIES_DIR = BASE_DIR / "user_cookies"
+KEY_FILE_PATH = BASE_DIR / ".cookie_key"
+
+AUTH_COOKIE_KEYS = (
+    "LOGIN_INFO",
+    "SID",
+    "HSID",
+    "SSID",
+    "SAPISID",
+    "APISID",
+    "__Secure-1PSID",
+    "__Secure-3PSID",
+    "__Secure-1PAPISID",
+    "__Secure-3PAPISID",
+)
+
+DEFAULT_TEST_YOUTUBE_URL = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+ALLOWED_YOUTUBE_HOSTS = {
+    "youtube.com",
+    "www.youtube.com",
+    "m.youtube.com",
+    "music.youtube.com",
+    "youtu.be",
+    "www.youtu.be",
+    "youtube-nocookie.com",
+    "www.youtube-nocookie.com",
+}
+
+
+# ------------------------------------------------------------------ #
+# Symmetric Encryption Helpers                                       #
+# ------------------------------------------------------------------ #
+
+def _derive_fernet_key(secret: str) -> bytes:
+    """Derive a valid 32-byte URL-safe base64 Fernet key from any secret string."""
+    raw = secret.strip().encode("utf-8")
+    try:
+        decoded = base64.urlsafe_b64decode(raw)
+        if len(decoded) == 32:
+            # Verify Fernet accepts it directly
+            Fernet(raw)
+            return raw
+    except Exception:
+        pass
+    digest = hashlib.sha256(raw).digest()
+    return base64.urlsafe_b64encode(digest)
+
+
+def _get_cookie_cipher() -> Fernet:
+    """Return a Fernet cipher initialized from COOKIE_ENCRYPTION_KEY, AUTH_SECRET, or local key file."""
+    env_secret = (os.getenv("COOKIE_ENCRYPTION_KEY") or os.getenv("AUTH_SECRET") or "").strip()
+    if env_secret:
+        return Fernet(_derive_fernet_key(env_secret))
+
+    is_cloud = any(
+        os.getenv(flag)
+        for flag in ("RENDER", "RAILWAY_ENVIRONMENT", "FLY_APP_NAME", "DYNO", "KUBERNETES_SERVICE_HOST")
+    )
+    if is_cloud:
+        logger.warning(
+            "COOKIE_ENCRYPTION_KEY is not set in deployment; falling back to local key file (%s). "
+            "Set COOKIE_ENCRYPTION_KEY so encrypted MongoDB cookies survive container restarts.",
+            KEY_FILE_PATH,
+        )
+
+    KEY_FILE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    if KEY_FILE_PATH.exists():
+        key_bytes = KEY_FILE_PATH.read_bytes().strip()
+        return Fernet(_derive_fernet_key(key_bytes.decode("utf-8", errors="ignore")))
+
+    new_key = Fernet.generate_key()
+    KEY_FILE_PATH.write_bytes(new_key)
+    try:
+        os.chmod(KEY_FILE_PATH, 0o600)
+    except Exception:
+        pass
+    return Fernet(new_key)
+
+
+def encrypt_cookies_text(plaintext: str) -> str:
+    """Encrypt Netscape cookies text for storage at rest."""
+    token = _get_cookie_cipher().encrypt(plaintext.encode("utf-8"))
+    return token.decode("utf-8")
+
+
+def decrypt_cookies_text(ciphertext: str) -> str:
+    """Decrypt stored Netscape cookies text."""
+    try:
+        plain = _get_cookie_cipher().decrypt(ciphertext.encode("utf-8"))
+        return plain.decode("utf-8")
+    except InvalidToken as exc:
+        raise ValueError(
+            "Stored cookies could not be decrypted. Verify COOKIE_ENCRYPTION_KEY matches the key used when saving."
+        ) from exc
+
+
+# ------------------------------------------------------------------ #
+# Netscape Cookie Formatting & Validation                            #
+# ------------------------------------------------------------------ #
+
+def _normalize_cookie_line(line: str) -> str:
+    """Normalize a single Netscape cookie line, repairing space-collapsed columns from copy-paste."""
+    stripped = line.strip()
+    if not stripped or stripped.startswith("#"):
+        return stripped
+
+    if "\t" in stripped:
+        parts = stripped.split("\t")
+        if len(parts) >= 7:
+            return "\t".join(parts[:6] + ["\t".join(parts[6:])])
+        return stripped
+
+    # Clipboard copy-paste can convert tabs to spaces: domain flag path secure expiry name value
+    ws_parts = stripped.split(None, 6)
+    if len(ws_parts) == 7:
+        flag = ws_parts[1].upper()
+        secure = ws_parts[3].upper()
+        expiry = ws_parts[4]
+        if flag in ("TRUE", "FALSE") and secure in ("TRUE", "FALSE") and expiry.isdigit():
+            ws_parts[1] = flag
+            ws_parts[3] = secure
+            return "\t".join(ws_parts)
+
+    return stripped
 
 
 def ensure_netscape_cookie_format(text: str) -> str:
     """
-    Ensure the cookies string strictly begins with the Netscape HTTP Cookie File header.
+    Ensure the cookies string strictly begins with the Netscape HTTP Cookie File header
+    and uses tab-delimited Netscape rows.
     Python's MozillaCookieJar rejects any file whose first line does not match `# Netscape HTTP Cookie File`.
     """
-    cleaned = text.strip().strip('"\'').replace("\\n", "\n")
+    cleaned = text.strip().strip('"\'').replace("\r\n", "\n").replace("\r", "\n").replace("\\n", "\n")
     if not cleaned:
-        return cleaned
+        return ""
 
-    # Check first non-empty line
-    lines = cleaned.splitlines()
-    first_non_empty = next((l.strip() for l in lines if l.strip()), "")
-    if not (first_non_empty.startswith("# Netscape HTTP Cookie File") or first_non_empty.startswith("# HTTP Cookie File")):
-        header = "# Netscape HTTP Cookie File\n# https://curl.haxx.se/rfc/cookie_spec.html\n# This is a generated file! Do not edit.\n\n"
-        cleaned = header + cleaned.lstrip()
+    raw_lines = cleaned.splitlines()
+    normalized_lines = [_normalize_cookie_line(line) for line in raw_lines]
+    cleaned_body = "\n".join(normalized_lines).strip()
 
-    return cleaned
+    first_non_empty = next((line.strip() for line in normalized_lines if line.strip()), "")
+    if not (
+        first_non_empty.startswith("# Netscape HTTP Cookie File")
+        or first_non_empty.startswith("# HTTP Cookie File")
+    ):
+        header = (
+            "# Netscape HTTP Cookie File\n"
+            "# https://curl.haxx.se/rfc/cookie_spec.html\n"
+            "# This is a generated file! Do not edit.\n\n"
+        )
+        cleaned_body = header + cleaned_body
+
+    return cleaned_body + "\n"
+
+
+def parse_and_validate_cookies(text: str) -> Dict[str, Any]:
+    """
+    Normalize, parse via MozillaCookieJar, and validate YouTube cookie presence and expiry.
+    Returns normalized text and non-sensitive diagnostics; raises ValueError on invalid input.
+    """
+    if not text or not text.strip():
+        raise ValueError("Cookies content cannot be empty.")
+
+    normalized = ensure_netscape_cookie_format(text)
+    tmp_path: Optional[Path] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            suffix=".txt",
+            prefix="cf_val_",
+            delete=False,
+        ) as tmp:
+            tmp.write(normalized)
+            tmp_path = Path(tmp.name)
+
+        cj = http.cookiejar.MozillaCookieJar(str(tmp_path))
+        cj.load(ignore_discard=True, ignore_expires=True)
+    except Exception as exc:
+        raise ValueError(
+            "Invalid Netscape cookies format. Export cookies using 'Get cookies.txt LOCALLY' "
+            "or ensure lines use 7 tab-separated Netscape columns."
+        ) from exc
+    finally:
+        if tmp_path and tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+    cookies_list = list(cj)
+    if not cookies_list:
+        raise ValueError("No valid cookies were found in the provided text.")
+
+    yt_cookies = [c for c in cookies_list if "youtube.com" in (c.domain or "").lower()]
+    if not yt_cookies:
+        raise ValueError("No '.youtube.com' cookies detected. Please export cookies while signed into YouTube.")
+
+    now_ts = time.time()
+    present_names = {c.name for c in yt_cookies}
+    auth_cookie_names = [name for name in AUTH_COOKIE_KEYS if name in present_names]
+    has_youtube_auth = bool(auth_cookie_names)
+
+    auth_expiries = [
+        int(c.expires)
+        for c in yt_cookies
+        if c.name in AUTH_COOKIE_KEYS and c.expires and int(c.expires) > 0
+    ]
+    all_expiries = [int(c.expires) for c in yt_cookies if c.expires and int(c.expires) > 0]
+    candidate_expiries = auth_expiries or all_expiries
+
+    earliest_expiry: Optional[str] = None
+    if candidate_expiries:
+        min_exp = min(candidate_expiries)
+        earliest_expiry = datetime.datetime.fromtimestamp(min_exp, tz=datetime.timezone.utc).isoformat()
+
+    expired_auth_cookies = [
+        c.name
+        for c in yt_cookies
+        if c.name in AUTH_COOKIE_KEYS and c.expires and 0 < int(c.expires) < now_ts
+    ]
+
+    return {
+        "normalized": normalized,
+        "cookie_count": len(cookies_list),
+        "youtube_cookie_count": len(yt_cookies),
+        "has_youtube_auth": has_youtube_auth,
+        "auth_cookie_names": auth_cookie_names,
+        "earliest_expiry": earliest_expiry,
+        "expired_auth_cookies": expired_auth_cookies,
+    }
 
 
 def is_valid_cookie_file(file_path: Path, auto_repair: bool = True) -> bool:
     """
     Verify whether the given file is a valid Netscape cookies file readable by MozillaCookieJar.
-    If auto_repair is True and the file only lacks the magic header, fix it in-place.
+    If auto_repair is True and the file lacks the magic header or has collapsed whitespace, repair in-place.
     """
     if not file_path.exists() or not file_path.is_file() or file_path.stat().st_size < 10:
         return False
@@ -51,8 +276,8 @@ def is_valid_cookie_file(file_path: Path, auto_repair: bool = True) -> bool:
     try:
         cj = http.cookiejar.MozillaCookieJar(str(file_path))
         cj.load(ignore_discard=True, ignore_expires=True)
-        return True
-    except Exception as e:
+        return len(cj) > 0
+    except Exception:
         if not auto_repair:
             return False
         try:
@@ -61,28 +286,152 @@ def is_valid_cookie_file(file_path: Path, auto_repair: bool = True) -> bool:
                 return False
             fixed = ensure_netscape_cookie_format(raw)
             file_path.write_text(fixed, encoding="utf-8")
-            # Try reloading
             cj = http.cookiejar.MozillaCookieJar(str(file_path))
             cj.load(ignore_discard=True, ignore_expires=True)
             logger.info("Automatically repaired Netscape cookie file format at %s", file_path)
-            return True
+            return len(cj) > 0
         except Exception as repair_err:
             logger.warning("Cookie file at %s is invalid and could not be repaired: %s", file_path, repair_err)
             return False
 
 
+# ------------------------------------------------------------------ #
+# Per-User Persistent Cookie Storage (MongoDB + Local Fallback)      #
+# ------------------------------------------------------------------ #
+
+def _is_authenticated_user(user_id: Optional[str]) -> bool:
+    return bool(user_id and user_id not in ("guest", "global"))
+
+
+def _user_fallback_file(user_id: str) -> Path:
+    safe_id = re.sub(r"[^a-zA-Z0-9_-]", "_", user_id)[:64] or "user"
+    return USER_COOKIES_DIR / f"{safe_id}.json"
+
+
+def _load_user_cookie_record(user_id: str) -> Optional[Dict[str, Any]]:
+    if not _is_authenticated_user(user_id):
+        return None
+    if db.is_db_connected():
+        doc = db.db_get_user_youtube_cookies(user_id)
+        if doc:
+            return doc
+
+    fallback_path = _user_fallback_file(user_id)
+    if fallback_path.exists():
+        try:
+            return json.loads(fallback_path.read_text(encoding="utf-8"))
+        except Exception:
+            return None
+    return None
+
+
+def _save_user_cookie_record(user_id: str, doc: Dict[str, Any]) -> None:
+    if db.is_db_connected():
+        db.db_save_user_youtube_cookies(user_id, doc)
+        return
+
+    USER_COOKIES_DIR.mkdir(parents=True, exist_ok=True)
+    fallback_path = _user_fallback_file(user_id)
+    fallback_path.write_text(json.dumps(doc, indent=2), encoding="utf-8")
+    try:
+        os.chmod(fallback_path, 0o600)
+    except Exception:
+        pass
+
+
+def _update_user_cookie_test_record(user_id: str, ok: bool, message: str, tested_at: str) -> None:
+    if db.is_db_connected():
+        db.db_update_user_youtube_cookies_test(user_id, ok=ok, message=message, tested_at=tested_at)
+        return
+
+    fallback_path = _user_fallback_file(user_id)
+    if fallback_path.exists():
+        try:
+            doc = json.loads(fallback_path.read_text(encoding="utf-8"))
+            doc["last_tested_at"] = tested_at
+            doc["last_test_ok"] = bool(ok)
+            doc["last_test_message"] = message
+            fallback_path.write_text(json.dumps(doc, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+
+
+def save_user_cookies(user_id: str, raw_cookies: str) -> Dict[str, Any]:
+    """Validate, encrypt, and persist YouTube cookies scoped to an authenticated user."""
+    if not _is_authenticated_user(user_id):
+        raise ValueError("Authentication required to save personal YouTube cookies.")
+
+    parsed = parse_and_validate_cookies(raw_cookies)
+    encrypted = encrypt_cookies_text(parsed["normalized"])
+    now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+    doc = {
+        "user_id": user_id,
+        "encrypted_cookies": encrypted,
+        "cookie_count": parsed["cookie_count"],
+        "youtube_cookie_count": parsed["youtube_cookie_count"],
+        "has_youtube_auth": parsed["has_youtube_auth"],
+        "auth_cookie_names": parsed["auth_cookie_names"],
+        "earliest_expiry": parsed["earliest_expiry"],
+        "expired_auth_cookies": parsed["expired_auth_cookies"],
+        "updated_at": now_iso,
+        "last_tested_at": None,
+        "last_test_ok": None,
+        "last_test_message": None,
+    }
+    _save_user_cookie_record(user_id, doc)
+    logger.info(
+        "Saved encrypted YouTube cookies for user=%s (%d cookies, auth=%s)",
+        user_id,
+        parsed["cookie_count"],
+        parsed["has_youtube_auth"],
+    )
+    return get_user_cookies_status(user_id)
+
+
+def delete_user_cookies(user_id: str) -> bool:
+    """Delete personal YouTube cookies from MongoDB and local encrypted fallback."""
+    if not _is_authenticated_user(user_id):
+        return False
+
+    deleted = False
+    if db.is_db_connected():
+        deleted = db.db_delete_user_youtube_cookies(user_id)
+
+    fallback_path = _user_fallback_file(user_id)
+    if fallback_path.exists():
+        try:
+            fallback_path.unlink()
+            deleted = True
+        except OSError:
+            pass
+
+    return deleted
+
+
+def get_decrypted_user_cookies(user_id: Optional[str]) -> Optional[str]:
+    """Load and decrypt personal YouTube cookies for an authenticated user, or None."""
+    if not _is_authenticated_user(user_id):
+        return None
+    doc = _load_user_cookie_record(user_id)  # type: ignore[arg-type]
+    if not doc or not doc.get("encrypted_cookies"):
+        return None
+    try:
+        return decrypt_cookies_text(doc["encrypted_cookies"])
+    except Exception as exc:
+        logger.warning("Failed to decrypt cookies for user=%s: %s", user_id, exc)
+        return None
+
+
+# ------------------------------------------------------------------ #
+# Server-Level Environment & Secret-File Cookie Fallback             #
+# ------------------------------------------------------------------ #
+
 def init_cookies_from_env() -> Optional[Path]:
     """
-    Check if YouTube cookies are passed via environment variables
-    (essential for cloud deployments like Render, Railway, Docker, Fly.io, Heroku)
-    and write them to a persistent cookies.txt file.
-
-    Supported env vars:
-    - YOUTUBE_COOKIES
-    - COOKIES_CONTENT
-    - COOKIES_TEXT
-    - YTDLP_COOKIES_TEXT
-    - COOKIES_BASE64
+    Check if YouTube cookies are passed via server environment variables
+    (YOUTUBE_COOKIES, COOKIES_CONTENT, COOKIES_TEXT, YTDLP_COOKIES_TEXT, COOKIES_BASE64)
+    and write them to DEFAULT_COOKIES_FILE for fallback usage.
     """
     try:
         raw_cookies = (
@@ -97,15 +446,18 @@ def init_cookies_from_env() -> Optional[Path]:
         if not raw_cookies and b64_cookies:
             try:
                 raw_cookies = base64.b64decode(b64_cookies).decode("utf-8", errors="ignore").strip()
-            except Exception as e:
-                logger.warning("Failed to decode COOKIES_BASE64: %s", e)
+            except Exception as exc:
+                logger.warning("Failed to decode COOKIES_BASE64: %s", exc)
 
         if raw_cookies:
-            # Ensure proper Netscape format and write
             cleaned = ensure_netscape_cookie_format(raw_cookies)
             DEFAULT_COOKIES_FILE.parent.mkdir(parents=True, exist_ok=True)
             DEFAULT_COOKIES_FILE.write_text(cleaned, encoding="utf-8")
-            logger.info("Successfully initialized YouTube cookies from environment variable to %s", DEFAULT_COOKIES_FILE)
+            try:
+                os.chmod(DEFAULT_COOKIES_FILE, 0o600)
+            except Exception:
+                pass
+            logger.info("Initialized fallback YouTube cookies from environment variable")
             return DEFAULT_COOKIES_FILE
     except Exception as exc:
         logger.warning("Error initializing cookies from environment: %s", exc)
@@ -114,15 +466,11 @@ def init_cookies_from_env() -> Optional[Path]:
 
 
 def find_cookies_file() -> Optional[Path]:
-    """
-    Discover cookies.txt file across common cloud deployment and local locations.
-    """
-    # 1. First check if cookies can be synthesized from env var
+    """Discover server-level fallback cookies.txt across deployment and local paths."""
     env_file = init_cookies_from_env()
     if env_file and is_valid_cookie_file(env_file, auto_repair=True):
         return env_file
 
-    # 2. Check candidate paths
     candidates = [
         os.getenv("COOKIES_FILE"),
         os.getenv("YTDLP_COOKIES"),
@@ -134,9 +482,9 @@ def find_cookies_file() -> Optional[Path]:
         APP_DIR / "www.youtube.com_cookies.txt",
         Path("cookies.txt"),
         Path("www.youtube.com_cookies.txt"),
-        Path("/etc/secrets/cookies.txt"),   # Render Secret Files mount path
-        Path("/app/cookies.txt"),           # Docker root
-        Path.home() / "cookies.txt",        # User home
+        Path("/etc/secrets/cookies.txt"),
+        Path("/app/cookies.txt"),
+        Path.home() / "cookies.txt",
     ]
 
     for cand in candidates:
@@ -152,84 +500,180 @@ def find_cookies_file() -> Optional[Path]:
     return None
 
 
-def get_cookies_status() -> Dict[str, Any]:
-    """
-    Return comprehensive diagnostics on the current YouTube cookie configuration.
-    """
-    cookie_path = find_cookies_file()
+def _get_fallback_status() -> Dict[str, Any]:
+    """Inspect server-level cookie fallback without exposing host filesystem paths."""
     browser_env = os.getenv("COOKIES_FROM_BROWSER", "").strip()
-
-    if not cookie_path and not browser_env:
-        return {
-            "configured": False,
-            "source": "none",
-            "path": None,
-            "has_youtube_auth": False,
-            "cookie_count": 0,
-            "message": "No cookies configured. Bot check may trigger on cloud deployment servers."
-        }
-
     if browser_env:
         return {
-            "configured": True,
-            "source": f"browser ({browser_env})",
-            "path": None,
+            "available": True,
+            "source": "server_browser",
             "has_youtube_auth": True,
             "cookie_count": -1,
-            "message": f"Using cookies from local browser '{browser_env}'"
+            "auth_cookie_names": [],
+            "message": f"Server fallback active via local browser '{browser_env}'",
+        }
+
+    cookie_path = find_cookies_file()
+    if not cookie_path:
+        return {
+            "available": False,
+            "source": "none",
+            "has_youtube_auth": False,
+            "cookie_count": 0,
+            "auth_cookie_names": [],
+            "message": "No cookies configured. Bot check may trigger on cloud deployment servers.",
         }
 
     try:
         content = cookie_path.read_text(encoding="utf-8", errors="ignore")
-        lines = [l.strip() for l in content.splitlines() if l.strip() and not l.startswith("#")]
-        has_yt = any("youtube.com" in l for l in lines)
-        has_auth = any(k in content for k in ("LOGIN_INFO", "SID", "SSID", "HSID", "__Secure-3PSID"))
-
+        parsed = parse_and_validate_cookies(content)
         return {
-            "configured": True,
-            "source": "file",
-            "path": str(cookie_path),
-            "has_youtube_auth": has_auth,
-            "cookie_count": len(lines),
-            "message": "Valid YouTube authenticated cookies loaded" if has_auth else "Cookies file loaded (auth tokens not detected)"
+            "available": True,
+            "source": "server_env",
+            "has_youtube_auth": parsed["has_youtube_auth"],
+            "cookie_count": parsed["cookie_count"],
+            "auth_cookie_names": parsed["auth_cookie_names"],
+            "earliest_expiry": parsed["earliest_expiry"],
+            "message": (
+                "Server fallback YouTube cookies active"
+                if parsed["has_youtube_auth"]
+                else "Server fallback cookies loaded (auth tokens not detected)"
+            ),
         }
-    except Exception as exc:
+    except Exception:
         return {
-            "configured": False,
+            "available": False,
             "source": "error",
-            "path": str(cookie_path) if cookie_path else None,
             "has_youtube_auth": False,
             "cookie_count": 0,
-            "message": f"Error reading cookies file: {exc}"
+            "auth_cookie_names": [],
+            "message": "Server fallback cookies file could not be parsed.",
         }
+
+
+def get_user_cookies_status(user_id: Optional[str]) -> Dict[str, Any]:
+    """
+    Return safe, non-secret diagnostics for the given user (or server fallback for guests).
+    Never returns raw cookie values or internal server filesystem paths.
+    """
+    is_auth_user = _is_authenticated_user(user_id)
+    fallback = _get_fallback_status()
+
+    if is_auth_user:
+        doc = _load_user_cookie_record(user_id)  # type: ignore[arg-type]
+        if doc and doc.get("encrypted_cookies"):
+            has_auth = bool(doc.get("has_youtube_auth"))
+            expired_list = doc.get("expired_auth_cookies") or []
+            if expired_list:
+                msg = f"Personal cookies saved, but expired tokens detected ({', '.join(expired_list[:3])}). Re-export fresh cookies."
+            elif has_auth:
+                msg = "Encrypted personal YouTube cookies active."
+            else:
+                msg = "Personal cookies saved, but YouTube auth tokens (LOGIN_INFO/SID) were not detected."
+
+            return {
+                "authenticated_user": True,
+                "configured": True,
+                "source": "user_db",
+                "has_youtube_auth": has_auth,
+                "cookie_count": int(doc.get("cookie_count") or 0),
+                "auth_cookie_names": list(doc.get("auth_cookie_names") or []),
+                "earliest_expiry": doc.get("earliest_expiry"),
+                "updated_at": doc.get("updated_at"),
+                "last_tested_at": doc.get("last_tested_at"),
+                "last_test_ok": doc.get("last_test_ok"),
+                "last_test_message": doc.get("last_test_message"),
+                "fallback_available": fallback["available"],
+                "message": msg,
+            }
+
+        if fallback["available"]:
+            return {
+                "authenticated_user": True,
+                "configured": True,
+                "source": fallback["source"],
+                "has_youtube_auth": fallback["has_youtube_auth"],
+                "cookie_count": fallback["cookie_count"],
+                "auth_cookie_names": fallback.get("auth_cookie_names", []),
+                "earliest_expiry": fallback.get("earliest_expiry"),
+                "updated_at": None,
+                "last_tested_at": None,
+                "last_test_ok": None,
+                "last_test_message": None,
+                "fallback_available": True,
+                "message": "Using server fallback cookies. Upload personal cookies to isolate your own YouTube session.",
+            }
+
+        return {
+            "authenticated_user": True,
+            "configured": False,
+            "source": "none",
+            "has_youtube_auth": False,
+            "cookie_count": 0,
+            "auth_cookie_names": [],
+            "earliest_expiry": None,
+            "updated_at": None,
+            "last_tested_at": None,
+            "last_test_ok": None,
+            "last_test_message": None,
+            "fallback_available": False,
+            "message": "No personal YouTube cookies configured. Paste or upload cookies.txt to bypass deployment bot checks.",
+        }
+
+    # Unauthenticated visitor / guest
+    return {
+        "authenticated_user": False,
+        "configured": fallback["available"],
+        "source": fallback["source"],
+        "has_youtube_auth": fallback["has_youtube_auth"],
+        "cookie_count": fallback["cookie_count"],
+        "auth_cookie_names": fallback.get("auth_cookie_names", []),
+        "earliest_expiry": fallback.get("earliest_expiry"),
+        "updated_at": None,
+        "last_tested_at": None,
+        "last_test_ok": None,
+        "last_test_message": None,
+        "fallback_available": fallback["available"],
+        "message": (
+            "Log in to manage personal YouTube cookies (server fallback is currently active)."
+            if fallback["available"]
+            else "Log in to save personal YouTube cookies for deployment authentication."
+        ),
+    }
+
+
+def get_cookies_status() -> Dict[str, Any]:
+    """Backwards-compatible status helper returning guest/server diagnostics."""
+    return get_user_cookies_status(None)
 
 
 def save_cookies_text(text: str) -> Path:
-    """Save user-provided raw Netscape cookies text directly to disk."""
-    cleaned = ensure_netscape_cookie_format(text)
+    """Legacy helper to save server-level cookies.txt directly to disk."""
+    parsed = parse_and_validate_cookies(text)
     DEFAULT_COOKIES_FILE.parent.mkdir(parents=True, exist_ok=True)
-    DEFAULT_COOKIES_FILE.write_text(cleaned, encoding="utf-8")
-    logger.info("Saved %d bytes of cookies to %s", len(cleaned), DEFAULT_COOKIES_FILE)
+    DEFAULT_COOKIES_FILE.write_text(parsed["normalized"], encoding="utf-8")
+    try:
+        os.chmod(DEFAULT_COOKIES_FILE, 0o600)
+    except Exception:
+        pass
+    logger.info("Saved %d bytes of cookies to %s", len(parsed["normalized"]), DEFAULT_COOKIES_FILE)
     return DEFAULT_COOKIES_FILE
 
 
-def get_yt_dlp_options(
+# ------------------------------------------------------------------ #
+# yt-dlp Options Builder & Ephemeral Cookie Context                  #
+# ------------------------------------------------------------------ #
+
+def _build_yt_dlp_opts(
+    cookiefile_path: Optional[Path],
+    browser_env: str,
     extra_opts: Optional[dict] = None,
     player_clients: Optional[list[str]] = None,
 ) -> dict:
-    """
-    Build robust yt-dlp options configured to bypass YouTube bot detection
-    in both local and cloud deployment environments.
-    """
-    cookies_path = find_cookies_file()
-    valid_cookies = bool(cookies_path and is_valid_cookie_file(cookies_path, auto_repair=True))
-    browser_env = os.getenv("COOKIES_FROM_BROWSER", "").strip()
-
-    # When cookies are available, web and mweb clients authenticate seamlessly with web session cookies.
-    # When cookies are not available, mobile app API clients (android/ios) have higher success on local IPs.
+    has_cookie_auth = bool(cookiefile_path) or bool(browser_env)
     if player_clients:
         clients = player_clients
-    elif valid_cookies or browser_env:
+    elif has_cookie_auth:
         clients = ["web", "mweb", "android", "ios"]
     else:
         clients = ["android", "ios", "mweb"]
@@ -242,7 +686,6 @@ def get_yt_dlp_options(
                 "player_client": clients
             }
         },
-        # Prioritize Hinglish / Hindi subtitles; strictly exclude pure English subtitles
         "subtitleslangs": ["hi-Latn", "hi", "hi-.*"],
         "http_headers": {
             "User-Agent": (
@@ -254,18 +697,15 @@ def get_yt_dlp_options(
         },
     }
 
-    # Pass cookies file or browser
-    if valid_cookies and cookies_path:
-        opts["cookiefile"] = str(cookies_path)
+    if cookiefile_path:
+        opts["cookiefile"] = str(cookiefile_path)
     elif browser_env:
         opts["cookiesfrombrowser"] = (browser_env, None, None, None)
 
-    # PO Token (Proof of Origin) if provided
     po_token = os.getenv("YOUTUBE_PO_TOKEN", "").strip()
     if po_token:
         opts["extractor_args"]["youtube"]["po_token"] = [po_token]
 
-    # Enable Node.js as JavaScript runtime if installed (critical for deciphering modern YouTube signatures)
     node_path = shutil.which("node")
     if node_path:
         opts["js_runtimes"] = {"node": {}}
@@ -274,6 +714,135 @@ def get_yt_dlp_options(
         opts.update(extra_opts)
 
     return opts
+
+
+@contextmanager
+def yt_dlp_options_context(
+    extra_opts: Optional[dict] = None,
+    player_clients: Optional[list[str]] = None,
+    user_id: Optional[str] = None,
+    allow_env_fallback: bool = True,
+) -> Iterator[dict]:
+    """
+    Context manager that builds yt-dlp options scoped to `user_id`.
+    When the user has personal encrypted cookies, decrypts them to an ephemeral 0600 temp file
+    and guarantees deletion on exit.
+    """
+    tmp_cookie_path: Optional[Path] = None
+    browser_env = os.getenv("COOKIES_FROM_BROWSER", "").strip()
+
+    try:
+        decrypted_user_cookies = get_decrypted_user_cookies(user_id)
+        if decrypted_user_cookies:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                suffix=".txt",
+                prefix="cf_yt_",
+                delete=False,
+            ) as tmp:
+                tmp.write(decrypted_user_cookies)
+                tmp_cookie_path = Path(tmp.name)
+            try:
+                os.chmod(tmp_cookie_path, 0o600)
+            except Exception:
+                pass
+            yield _build_yt_dlp_opts(tmp_cookie_path, "", extra_opts, player_clients)
+            return
+
+        fallback_path = find_cookies_file() if allow_env_fallback else None
+        yield _build_yt_dlp_opts(fallback_path, browser_env if allow_env_fallback else "", extra_opts, player_clients)
+    finally:
+        if tmp_cookie_path and tmp_cookie_path.exists():
+            try:
+                tmp_cookie_path.unlink()
+            except OSError:
+                pass
+
+
+def get_yt_dlp_options(
+    extra_opts: Optional[dict] = None,
+    player_clients: Optional[list[str]] = None,
+) -> dict:
+    """
+    Build yt-dlp options using server-level cookies configuration.
+    Prefer `yt_dlp_options_context(..., user_id=...)` for user-scoped requests.
+    """
+    cookies_path = find_cookies_file()
+    valid_cookies = bool(cookies_path and is_valid_cookie_file(cookies_path, auto_repair=True))
+    browser_env = os.getenv("COOKIES_FROM_BROWSER", "").strip()
+    return _build_yt_dlp_opts(
+        cookies_path if valid_cookies else None,
+        browser_env,
+        extra_opts=extra_opts,
+        player_clients=player_clients,
+    )
+
+
+def verify_user_cookies_live(
+    user_id: str,
+    test_url: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Verify an authenticated user's personal YouTube cookies live against YouTube via yt-dlp.
+    Does not fall back to server env cookies so the user's own session is genuinely tested.
+    """
+    if not _is_authenticated_user(user_id):
+        raise ValueError("Authentication required to test personal YouTube cookies.")
+
+    decrypted = get_decrypted_user_cookies(user_id)
+    if not decrypted:
+        raise ValueError("No personal YouTube cookies saved for your account yet.")
+
+    target_url = (test_url or DEFAULT_TEST_YOUTUBE_URL).strip()
+    parsed = urlparse(target_url)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme not in ("http", "https") or host not in ALLOWED_YOUTUBE_HOSTS:
+        raise ValueError("Please provide a valid YouTube URL for live cookie verification.")
+
+    tested_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    last_error: Optional[Exception] = None
+    info: Optional[Dict[str, Any]] = None
+
+    for clients in (["web", "mweb"], ["mweb"], ["web"]):
+        try:
+            with yt_dlp_options_context(
+                extra_opts={"skip_download": True},
+                player_clients=clients,
+                user_id=user_id,
+                allow_env_fallback=False,
+            ) as opts:
+                with yt_dlp.YoutubeDL(opts) as ydl:
+                    extracted = ydl.extract_info(target_url, download=False)
+                    if extracted and extracted.get("title"):
+                        info = extracted
+                        break
+        except Exception as exc:
+            last_error = exc
+            continue
+
+    if info:
+        title = str(info.get("title") or "YouTube Video")[:100]
+        msg = f"Live verification passed (loaded '{title}')."
+        _update_user_cookie_test_record(user_id, ok=True, message=msg, tested_at=tested_at)
+        return {
+            "valid": True,
+            "tested_at": tested_at,
+            "video_title": title,
+            "message": msg,
+            "status": get_user_cookies_status(user_id),
+        }
+
+    err_text = clean_ytdlp_error(last_error or "Verification failed")
+    short_err = err_text.splitlines()[0][:240]
+    _update_user_cookie_test_record(user_id, ok=False, message=short_err, tested_at=tested_at)
+    return {
+        "valid": False,
+        "tested_at": tested_at,
+        "video_title": None,
+        "message": short_err,
+        "status": get_user_cookies_status(user_id),
+    }
 
 
 def clean_ytdlp_error(err: Exception | str) -> str:
@@ -287,12 +856,11 @@ def clean_ytdlp_error(err: Exception | str) -> str:
             f"{clean}\n\n"
             "[YouTube Bot Check Triggered in Deployment]\n"
             "Cloud hosts (Render, Railway, AWS, Docker) have datacenter IPs that require authentication.\n"
-            "To fix this, provide YouTube cookies using ANY of the following methods:\n"
-            "1. Set the 'YOUTUBE_COOKIES' or 'COOKIES_CONTENT' environment variable in your deployment dashboard with your exported Netscape cookies.\n"
-            "2. Place a 'cookies.txt' file in the ClipForge folder or mount it at /etc/secrets/cookies.txt (Render Secret Files).\n"
-            "3. Set COOKIES_FILE=/path/to/cookies.txt in your .env file.\n"
+            "To fix this, configure your YouTube cookies:\n"
+            "1. Log in to ClipForge Studio and open Accounts -> Cookies (Bot Bypass) to save encrypted personal cookies.\n"
+            "2. Or set the 'YOUTUBE_COOKIES' / 'COOKIES_BASE64' environment variable in your deployment dashboard.\n"
+            "3. Or mount cookies.txt at /etc/secrets/cookies.txt (Render Secret Files).\n"
             "Tip: Export cookies in 1 click using the 'Get cookies.txt LOCALLY' Chrome/Firefox extension while signed into YouTube."
         )
 
     return clean
-

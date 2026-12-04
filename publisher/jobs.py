@@ -2,17 +2,20 @@
 publisher/jobs.py — Background multi-account publisher orchestrator and live status tracker.
 """
 
+import copy
 import os
 import re
 import uuid
 import datetime
 import threading
+import urllib.parse
 from pathlib import Path
 from typing import Optional
 from urllib.parse import quote
 from dotenv import load_dotenv
 
 from storage import find_account
+from services.media_utils import extract_part_number, find_file_in_dir
 from publisher.models import PublishRequest, BatchPublishRequest, TargetStatus
 from publisher.youtube_publisher import upload_to_youtube
 from publisher.instagram_publisher import publish_to_instagram_reel
@@ -20,6 +23,8 @@ from publisher.history import record_publish_job
 
 _publish_jobs: dict[str, dict] = {}
 _batch_publish_jobs: dict[str, dict] = {}
+_publish_cancel_events: dict[str, threading.Event] = {}
+_publish_pause_events: dict[str, threading.Event] = {}
 _jobs_lock = threading.Lock()
 
 
@@ -47,66 +52,280 @@ def _compute_part_schedule_times(
         return None, None
 
 
+def _snapshot_public_job(job: dict) -> dict:
+    """Return a thread-safe deep copy without internal keys like `_request`."""
+    snap = copy.deepcopy({k: v for k, v in job.items() if k != "_request"})
+    return snap
+
+
+def _get_or_create_cancel_event(job_id: str) -> threading.Event:
+    with _jobs_lock:
+        ev = _publish_cancel_events.get(job_id)
+        if ev is None:
+            ev = threading.Event()
+            _publish_cancel_events[job_id] = ev
+        return ev
+
+
+def _get_or_create_pause_event(job_id: str) -> threading.Event:
+    with _jobs_lock:
+        ev = _publish_pause_events.get(job_id)
+        if ev is None:
+            ev = threading.Event()
+            _publish_pause_events[job_id] = ev
+        return ev
+
+
+def _mark_pending_targets_cancelled(targets: list[dict], reason: str = "Cancelled by user") -> None:
+    now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    for t in targets:
+        if t.get("status") in ("queued", "uploading", "held", "waiting", "pending", "paused"):
+            t["status"] = "cancelled"
+            t["stage"] = reason
+            t["error"] = reason
+            t["finished_at"] = now_iso
+
+
+def _mark_pending_targets_paused(targets: list[dict], reason: str = "Paused by user") -> None:
+    for t in targets:
+        if t.get("status") in ("queued", "held", "waiting", "pending"):
+            t["status"] = "paused"
+            t["stage"] = reason
+
+
+def list_active_publish_jobs() -> list[dict]:
+    """Return active and recent single & batch publish jobs formatted cleanly for JobsView."""
+    with _jobs_lock:
+        items: list[dict] = []
+        for jid, job in _publish_jobs.items():
+            snap = _snapshot_public_job(job)
+            targets = snap.get("targets", [])
+            avg_pct = (
+                int(round(sum(t.get("progress", 0) for t in targets) / max(1, len(targets))))
+                if targets
+                else 0
+            )
+            if snap.get("all_done") and snap.get("status") in ("completed", "partial"):
+                avg_pct = 100
+            active_tgt = next((t for t in targets if t.get("status") == "uploading"), None)
+            stage_msg = (
+                (active_tgt.get("stage") if active_tgt else None)
+                or snap.get("error")
+                or (f"Publishing \"{snap.get('clip_name')}\"..." if not snap.get("all_done") else f"Publish {snap.get('status', 'done')}")
+            )
+            items.append({
+                "id": jid,
+                "job_id": jid,
+                "is_batch": False,
+                "kind": "publish",
+                "status": snap.get("status", "uploading"),
+                "progress": avg_pct,
+                "current_clip": 1,
+                "total_clips": 1,
+                "current_clip_name": snap.get("clip_name"),
+                "title": snap.get("title") or snap.get("clip_name") or "Publish Reel",
+                "stage_msg": stage_msg,
+                "message": stage_msg,
+                "last_stage": snap.get("last_stage") or "uploading",
+                "failed_stage": snap.get("failed_stage"),
+                "error": snap.get("error"),
+                "targets": targets,
+                "created_at": snap.get("started_at", ""),
+                "clips_count": 1,
+            })
+
+        for bid, batch in _batch_publish_jobs.items():
+            snap = _snapshot_public_job(batch)
+            cur_idx = snap.get("current_clip_index", 0) or 0
+            clips = snap.get("clips", [])
+            cur_targets = clips[cur_idx].get("targets", []) if 0 <= cur_idx < len(clips) else []
+            items.append({
+                "id": bid,
+                "job_id": bid,
+                "batch_id": bid,
+                "is_batch": True,
+                "kind": "publish",
+                "status": snap.get("status", "running"),
+                "progress": snap.get("progress", 0),
+                "stage_progress": snap.get("current_clip_progress", 0),
+                "current_clip": snap.get("current_clip_number", cur_idx + 1),
+                "total_clips": snap.get("total_clips", len(clips)),
+                "current_clip_name": snap.get("current_clip_name"),
+                "title": f"Batch Publish ({snap.get('total_clips', len(clips))} clips)",
+                "stage_msg": snap.get("stage_msg") or snap.get("message") or "",
+                "message": snap.get("message") or snap.get("stage_msg") or "",
+                "last_stage": snap.get("last_stage") or f"clip_{cur_idx + 1}",
+                "failed_stage": snap.get("failed_stage"),
+                "failed_clip_index": snap.get("failed_clip_index"),
+                "error": snap.get("error_message"),
+                "targets": cur_targets,
+                "created_at": snap.get("started_at", ""),
+                "clips_count": snap.get("total_clips", len(clips)),
+            })
+
+    items.sort(key=lambda x: x.get("created_at") or "", reverse=True)
+    return items
+
+
+def cancel_publish_job(job_id: str, is_batch: Optional[bool] = None) -> dict | None:
+    """Cooperatively cancel a single or batch publish job and mark pending targets cancelled."""
+    ev = _get_or_create_cancel_event(job_id)
+    ev.set()
+
+    with _jobs_lock:
+        if is_batch is True or (is_batch is None and job_id in _batch_publish_jobs):
+            batch = _batch_publish_jobs.get(job_id)
+            if not batch:
+                return None
+            batch["status"] = "cancelled"
+            batch["all_done"] = True
+            batch["error_message"] = "Batch publishing cancelled by user."
+            batch["message"] = "Batch publishing cancelled by user."
+            batch["stage_msg"] = "Batch publishing cancelled by user."
+            for clip_entry in batch.get("clips", []):
+                _mark_pending_targets_cancelled(clip_entry.get("targets", []))
+            return _snapshot_public_job(batch)
+
+        job = _publish_jobs.get(job_id)
+        if not job:
+            return None
+        job["status"] = "cancelled"
+        job["all_done"] = True
+        job["error"] = "Publishing cancelled by user."
+        job["finished_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        _mark_pending_targets_cancelled(job.get("targets", []))
+        return _snapshot_public_job(job)
+
+
+def delete_publish_job_entry(job_id: str) -> bool:
+    """Remove a publish or batch publish entry from in-memory tracking."""
+    with _jobs_lock:
+        removed = False
+        if job_id in _publish_jobs:
+            del _publish_jobs[job_id]
+            removed = True
+        if job_id in _batch_publish_jobs:
+            del _batch_publish_jobs[job_id]
+            removed = True
+        if removed:
+            _publish_cancel_events.pop(job_id, None)
+            _publish_pause_events.pop(job_id, None)
+        return removed
+
+
+def pause_publish_job(job_id: str, is_batch: Optional[bool] = None) -> dict | None:
+    """Cooperatively pause a single or batch publish job at its current stage."""
+    ev = _get_or_create_pause_event(job_id)
+    ev.set()
+
+    with _jobs_lock:
+        if is_batch is True or (is_batch is None and job_id in _batch_publish_jobs):
+            batch = _batch_publish_jobs.get(job_id)
+            if not batch:
+                return None
+            if batch.get("status") in ("completed", "cancelled"):
+                raise ValueError(f"Cannot pause batch publish in '{batch.get('status')}' state")
+            cur_idx = batch.get("current_clip_index", 0) or 0
+            batch["status"] = "paused"
+            batch["all_done"] = False
+            batch["paused_clip_index"] = cur_idx
+            batch["last_stage"] = f"clip_{cur_idx + 1}"
+            batch["message"] = f"Paused at Part {cur_idx + 1} ({batch.get('current_clip_name') or 'clip'})"
+            batch["stage_msg"] = batch["message"]
+            for clip_entry in batch.get("clips", []):
+                _mark_pending_targets_paused(clip_entry.get("targets", []))
+            return _snapshot_public_job(batch)
+
+        job = _publish_jobs.get(job_id)
+        if not job:
+            return None
+        if job.get("status") in ("completed", "cancelled"):
+            raise ValueError(f"Cannot pause publish job in '{job.get('status')}' state")
+        job["status"] = "paused"
+        job["all_done"] = False
+        job["last_stage"] = job.get("last_stage") or "uploading"
+        _mark_pending_targets_paused(job.get("targets", []))
+        return _snapshot_public_job(job)
+
+
+def clear_completed_publish_jobs() -> int:
+    """Remove finished/cancelled publish jobs from in-memory tracking."""
+    done_statuses = {"completed", "failed", "partial", "cancelled", "error"}
+    removed = 0
+    with _jobs_lock:
+        for map_ref in (_publish_jobs, _batch_publish_jobs):
+            to_del = [k for k, v in map_ref.items() if v.get("all_done") or v.get("status") in done_statuses]
+            for k in to_del:
+                del map_ref[k]
+                _publish_cancel_events.pop(k, None)
+                _publish_pause_events.pop(k, None)
+                removed += 1
+    return removed
+
+
 def resolve_clip_file(clip_path_str: str) -> Path:
-    """Find the clip file on disk given a relative or absolute path, or filename."""
-    import urllib.parse
+    """Find the clip file safely on disk given a relative path, media URL, or filename."""
     unquoted = urllib.parse.unquote(clip_path_str)
-    
-    path = Path(unquoted)
-    if path.is_file():
-        return path.resolve()
-
-    raw_path = Path(clip_path_str)
-    if raw_path.is_file():
-        return raw_path.resolve()
-
-    # Try relative to project root
     project_root = Path(__file__).resolve().parent.parent
-    for candidate in [project_root / unquoted, project_root / clip_path_str]:
-        if candidate.is_file():
-            return candidate.resolve()
+    clips_dir = (project_root / "data" / "clips").resolve()
+    data_dir = (project_root / "data").resolve()
 
-    # Try searching within data/clips
-    clips_dir = project_root / "data" / "clips"
     clean_sub = unquoted.replace("\\", "/").strip("/")
-    if clean_sub.startswith("media/clips/"):
-        rel = clean_sub[len("media/clips/"):]
-        if (clips_dir / rel).is_file():
-            return (clips_dir / rel).resolve()
-    if clean_sub.startswith("clips/"):
-        rel = clean_sub[len("clips/"):]
-        if (clips_dir / rel).is_file():
-            return (clips_dir / rel).resolve()
+    for prefix in ("media/clips/", "clips/"):
+        if clean_sub.startswith(prefix):
+            clean_sub = clean_sub[len(prefix):]
 
-    if (clips_dir / clean_sub).is_file():
-        return (clips_dir / clean_sub).resolve()
-    if clips_dir.exists():
-        for p in clips_dir.rglob("*"):
-            if p.is_file() and (p.name == path.name or p.name == raw_path.name):
-                return p.resolve()
+    found = find_file_in_dir(clips_dir, clean_sub)
+    if found:
+        return found.resolve()
 
-    # Try searching anywhere in data/
-    data_dir = project_root / "data"
-    if data_dir.exists():
-        for p in data_dir.rglob("*"):
-            if p.is_file() and (p.name == path.name or p.name == raw_path.name):
-                return p.resolve()
+    # Check direct absolute/relative path ONLY if inside project's data directory
+    for raw_cand in (Path(unquoted), Path(clip_path_str), project_root / unquoted, project_root / clip_path_str):
+        try:
+            resolved = raw_cand.resolve()
+            if resolved.is_file() and (resolved.is_relative_to(data_dir)):
+                return resolved
+        except Exception:
+            continue
+
+    found_data = find_file_in_dir(data_dir, clean_sub)
+    if found_data:
+        return found_data.resolve()
 
     raise FileNotFoundError(f"Clip file could not be found: '{clip_path_str}'")
 
 
 def _run_publish_job(job_id: str, request: PublishRequest, clip_file: Path) -> None:
     now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    cancel_event = _get_or_create_cancel_event(job_id)
+    pause_event = _get_or_create_pause_event(job_id)
 
     with _jobs_lock:
         job = _publish_jobs.get(job_id)
         if not job:
             return
 
-    load_dotenv(override=True)
-    public_base = os.getenv("PUBLIC_BASE_URL", "http://localhost:8000").rstrip("/")
+    load_dotenv(Path(__file__).resolve().parent.parent / ".env", override=True)
+    public_base = os.getenv("PUBLIC_BASE_URL", "http://localhost:10000").rstrip("/")
 
     for i, target in enumerate(request.targets):
+        if cancel_event.is_set():
+            with _jobs_lock:
+                _mark_pending_targets_cancelled(job.get("targets", [])[i:])
+            break
+        if pause_event.is_set():
+            with _jobs_lock:
+                job["status"] = "paused"
+                job["all_done"] = False
+                job["last_stage"] = f"target_{i}_{target.platform}"
+                _mark_pending_targets_paused(job.get("targets", [])[i:])
+            return
+
+        with _jobs_lock:
+            if job["targets"][i].get("status") == "success":
+                continue
+            job["last_stage"] = f"target_{i}_{target.platform}"
+
         account = find_account(target.account_id)
         if not account:
             with _jobs_lock:
@@ -344,23 +563,40 @@ def _run_publish_job(job_id: str, request: PublishRequest, clip_file: Path) -> N
                 job["targets"][i]["finished_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
 
     with _jobs_lock:
+        if pause_event.is_set() or job.get("status") == "paused":
+            job["status"] = "paused"
+            job["all_done"] = False
+            _mark_pending_targets_paused(job.get("targets", []))
+            return
         job["all_done"] = True
-        all_success = all(t.get("status") == "success" for t in job.get("targets", []))
-        any_success = any(t.get("status") == "success" for t in job.get("targets", []))
-        all_failed = all(t.get("status") == "failed" for t in job.get("targets", []))
-
-        if all_success:
-            job["status"] = "completed"
-        elif all_failed:
-            job["status"] = "failed"
-            job["error"] = job["targets"][0].get("error") if job["targets"] else "Upload failed"
-        elif any_success:
-            job["status"] = "partial"
+        if cancel_event.is_set() or job.get("status") == "cancelled":
+            job["status"] = "cancelled"
+            job["error"] = job.get("error") or "Publishing cancelled by user."
+            _mark_pending_targets_cancelled(job.get("targets", []))
         else:
-            job["status"] = "completed"
+            all_success = all(t.get("status") == "success" for t in job.get("targets", []))
+            any_success = any(t.get("status") == "success" for t in job.get("targets", []))
+            all_failed = all(t.get("status") == "failed" for t in job.get("targets", []))
+
+            if all_success:
+                job["status"] = "completed"
+                job["failed_stage"] = None
+                job["error"] = None
+            elif all_failed:
+                job["status"] = "failed"
+                first_fail = next((t for t in job.get("targets", []) if t.get("status") == "failed"), None)
+                job["failed_stage"] = f"target_{first_fail.get('platform', 'upload')}" if first_fail else "uploading"
+                job["error"] = (first_fail or {}).get("error") or "Upload failed"
+            elif any_success:
+                job["status"] = "partial"
+                first_fail = next((t for t in job.get("targets", []) if t.get("status") == "failed"), None)
+                job["failed_stage"] = f"target_{first_fail.get('platform', 'upload')}" if first_fail else "uploading"
+                job["error"] = (first_fail or {}).get("error") or "Some channels failed"
+            else:
+                job["status"] = "completed"
 
         job["finished_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
-        job_copy = dict(job)
+        job_copy = _snapshot_public_job(job)
 
     # Persist the finished run to data/publish_history.json
     try:
@@ -403,11 +639,16 @@ def start_publish_job(request: PublishRequest) -> dict:
         "privacy": request.privacy or "public",
         "started_at": now,
         "status": "uploading",
+        "last_stage": "uploading",
+        "failed_stage": None,
         "targets": targets_status,
         "all_done": False,
+        "_request": request,
     }
 
     with _jobs_lock:
+        _publish_cancel_events[job_id] = threading.Event()
+        _publish_pause_events[job_id] = threading.Event()
         _publish_jobs[job_id] = job_entry
 
     thread = threading.Thread(
@@ -417,14 +658,14 @@ def start_publish_job(request: PublishRequest) -> dict:
     )
     thread.start()
 
-    return dict(job_entry)
+    return _snapshot_public_job(job_entry)
 
 
 def get_publish_job_status(job_id: str) -> dict | None:
     with _jobs_lock:
         job = _publish_jobs.get(job_id)
         if job:
-            return dict(job)
+            return _snapshot_public_job(job)
 
     # If not in active memory, check history file
     from publisher.history import get_publish_history
@@ -437,9 +678,10 @@ def get_publish_job_status(job_id: str) -> dict | None:
 
 
 def _run_batch_publish_job(batch_id: str, request: BatchPublishRequest, start_index: int = 0) -> None:
-    import time
-    load_dotenv(override=True)
-    public_base = os.getenv("PUBLIC_BASE_URL", "http://localhost:8000").rstrip("/")
+    load_dotenv(Path(__file__).resolve().parent.parent / ".env", override=True)
+    public_base = os.getenv("PUBLIC_BASE_URL", "http://localhost:10000").rstrip("/")
+    cancel_event = _get_or_create_cancel_event(batch_id)
+    pause_event = _get_or_create_pause_event(batch_id)
     with _jobs_lock:
         batch = _batch_publish_jobs.get(batch_id)
         if not batch:
@@ -450,6 +692,28 @@ def _run_batch_publish_job(batch_id: str, request: BatchPublishRequest, start_in
     MAX_RETRIES = 3
 
     for clip_idx in range(start_index, len(request.clip_paths)):
+        if cancel_event.is_set():
+            with _jobs_lock:
+                batch["status"] = "cancelled"
+                batch["all_done"] = True
+                batch["error_message"] = "Batch publishing cancelled by user."
+                batch["message"] = "Batch publishing cancelled by user."
+                batch["stage_msg"] = "Batch publishing cancelled by user."
+                for rem_idx in range(clip_idx, len(request.clip_paths)):
+                    _mark_pending_targets_cancelled(batch["clips"][rem_idx]["targets"])
+            return
+        if pause_event.is_set():
+            with _jobs_lock:
+                batch["status"] = "paused"
+                batch["all_done"] = False
+                batch["paused_clip_index"] = clip_idx
+                batch["last_stage"] = f"clip_{clip_idx + 1}"
+                batch["message"] = f"Paused at Part {clip_idx + 1}"
+                batch["stage_msg"] = batch["message"]
+                for rem_idx in range(clip_idx, len(request.clip_paths)):
+                    _mark_pending_targets_paused(batch["clips"][rem_idx]["targets"])
+            return
+
         clip_path_str = request.clip_paths[clip_idx]
         try:
             clip_file = resolve_clip_file(clip_path_str)
@@ -470,13 +734,8 @@ def _run_batch_publish_job(batch_id: str, request: BatchPublishRequest, start_in
             return
 
         # Determine actual part number of this clip (fallback to clip_idx + 1)
-        part_m = (
-            re.search(r"part[_\s\-]*(\d+)", clip_file.stem, re.IGNORECASE)
-            or re.search(r"viral[_\s\-]*#?(\d+)", clip_file.stem, re.IGNORECASE)
-            or re.search(r"[_\s\-](\d+)$", clip_file.stem)
-            or re.search(r"(\d+)$", clip_file.stem)
-        )
-        actual_part_num = int(part_m.group(1)) if part_m else (clip_idx + 1)
+        _, extracted_part, _ = extract_part_number(clip_file.name)
+        actual_part_num = extracted_part if extracted_part > 0 else (clip_idx + 1)
 
         raw_prefix = request.title_prefix or request.title
         if raw_prefix:
@@ -537,6 +796,28 @@ def _run_batch_publish_job(batch_id: str, request: BatchPublishRequest, start_in
 
         # Upload for each selected target with retry capability (up to 3 attempts)
         for target_idx, target in enumerate(request.targets):
+            if cancel_event.is_set():
+                with _jobs_lock:
+                    _mark_pending_targets_cancelled(batch["clips"][clip_idx]["targets"][target_idx:])
+                break
+            if pause_event.is_set():
+                with _jobs_lock:
+                    batch["status"] = "paused"
+                    batch["all_done"] = False
+                    batch["paused_clip_index"] = clip_idx
+                    batch["last_stage"] = f"clip_{clip_idx + 1}_target_{target_idx}"
+                    batch["message"] = f"Paused at Part {clip_idx + 1} ({clip_file.name})"
+                    batch["stage_msg"] = batch["message"]
+                    for rem_idx in range(clip_idx, len(request.clip_paths)):
+                        slice_start = target_idx if rem_idx == clip_idx else 0
+                        _mark_pending_targets_paused(batch["clips"][rem_idx]["targets"][slice_start:])
+                return
+
+            with _jobs_lock:
+                if batch["clips"][clip_idx]["targets"][target_idx].get("status") == "success":
+                    continue
+                batch["last_stage"] = f"clip_{clip_idx + 1}_{target.platform}"
+
             account = find_account(target.account_id)
             if not account:
                 with _jobs_lock:
@@ -549,6 +830,8 @@ def _run_batch_publish_job(batch_id: str, request: BatchPublishRequest, start_in
             last_target_err = ""
 
             for attempt in range(1, MAX_RETRIES + 1):
+                if cancel_event.is_set() or pause_event.is_set():
+                    break
                 with _jobs_lock:
                     batch["clips"][clip_idx]["targets"][target_idx]["status"] = "uploading"
                     batch["clips"][clip_idx]["targets"][target_idx]["progress"] = 10 if attempt == 1 else 15
@@ -710,14 +993,46 @@ def _run_batch_publish_job(batch_id: str, request: BatchPublishRequest, start_in
 
                 except Exception as exc:
                     last_target_err = str(exc)
+                    if cancel_event.is_set() or pause_event.is_set():
+                        break
                     if attempt < MAX_RETRIES:
-                        time.sleep(3 * attempt)
+                        waited = 0.0
+                        while waited < 3 * attempt:
+                            if cancel_event.is_set() or pause_event.is_set():
+                                break
+                            cancel_event.wait(0.25)
+                            waited += 0.25
+                        if cancel_event.is_set() or pause_event.is_set():
+                            break
                     else:
                         with _jobs_lock:
                             batch["clips"][clip_idx]["targets"][target_idx]["status"] = "failed"
                             batch["clips"][clip_idx]["targets"][target_idx]["progress"] = 0
                             batch["clips"][clip_idx]["targets"][target_idx]["error"] = f"Failed after {MAX_RETRIES} attempts: {last_target_err}"
                             batch["clips"][clip_idx]["targets"][target_idx]["finished_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+        if pause_event.is_set():
+            with _jobs_lock:
+                batch["status"] = "paused"
+                batch["all_done"] = False
+                batch["paused_clip_index"] = clip_idx
+                batch["last_stage"] = f"clip_{clip_idx + 1}"
+                batch["message"] = f"Paused at Part {clip_idx + 1} ({clip_file.name})"
+                batch["stage_msg"] = batch["message"]
+                for rem_idx in range(clip_idx, len(request.clip_paths)):
+                    _mark_pending_targets_paused(batch["clips"][rem_idx]["targets"])
+            return
+
+        if cancel_event.is_set():
+            with _jobs_lock:
+                batch["status"] = "cancelled"
+                batch["all_done"] = True
+                batch["error_message"] = "Batch publishing cancelled by user."
+                batch["message"] = "Batch publishing cancelled by user."
+                batch["stage_msg"] = "Batch publishing cancelled by user."
+                for rem_idx in range(clip_idx, len(request.clip_paths)):
+                    _mark_pending_targets_cancelled(batch["clips"][rem_idx]["targets"])
+            return
 
         # Save completed clip record to history
         with _jobs_lock:
@@ -780,19 +1095,8 @@ def start_batch_publish_job(request: BatchPublishRequest) -> dict:
     batch_id = uuid.uuid4().hex
     now = datetime.datetime.now(datetime.timezone.utc).isoformat()
 
-    # Ensure clip paths are strictly sorted ascending by part number (Part 1 to Part N)
-    def _extract_part_num(path_str: str) -> tuple:
-        stem = Path(path_str).stem
-        m = (
-            re.search(r"part[_\s\-]*(\d+)", stem, re.IGNORECASE)
-            or re.search(r"viral[_\s\-]*#?(\d+)", stem, re.IGNORECASE)
-            or re.search(r"[_\s\-](\d+)$", stem)
-            or re.search(r"(\d+)$", stem)
-        )
-        return (0, int(m.group(1)), stem) if m else (1, 0, stem)
-
     if request.clip_paths and len(request.clip_paths) > 1:
-        request.clip_paths = sorted(request.clip_paths, key=_extract_part_num)
+        request.clip_paths = sorted(request.clip_paths, key=extract_part_number)
 
     clips_list = []
     for clip_path in request.clip_paths:
@@ -846,6 +1150,8 @@ def start_batch_publish_job(request: BatchPublishRequest) -> dict:
     }
 
     with _jobs_lock:
+        _publish_cancel_events[batch_id] = threading.Event()
+        _publish_pause_events[batch_id] = threading.Event()
         _batch_publish_jobs[batch_id] = batch_entry
 
     thread = threading.Thread(
@@ -855,7 +1161,8 @@ def start_batch_publish_job(request: BatchPublishRequest) -> dict:
     )
     thread.start()
 
-    return batch_entry
+    with _jobs_lock:
+        return _snapshot_public_job(batch_entry)
 
 
 def retry_batch_publish_job(batch_id: str, skip_failed: bool = False) -> dict:
@@ -873,28 +1180,37 @@ def retry_batch_publish_job(batch_id: str, skip_failed: bool = False) -> dict:
         if not request:
             raise ValueError("Original batch request configuration not found")
 
-        failed_idx = batch.get("failed_clip_index", 0) or 0
+        failed_idx = batch.get("failed_clip_index")
+        if failed_idx is None:
+            failed_idx = batch.get("paused_clip_index")
+        if failed_idx is None:
+            failed_idx = batch.get("current_clip_index", 0) or 0
         start_idx = failed_idx + 1 if skip_failed else failed_idx
 
         if start_idx >= len(request.clip_paths):
             batch["status"] = "completed"
             batch["all_done"] = True
             batch["error_message"] = None
-            return dict(batch)
+            return _snapshot_public_job(batch)
 
-        # Reset queued status for clips starting from start_idx
+        # Reset non-succeeded targets starting from start_idx (preserves already-published targets!)
         for idx in range(start_idx, len(request.clip_paths)):
             for t in batch["clips"][idx]["targets"]:
-                t["status"] = "queued"
-                t["progress"] = 0
-                t["error"] = None
-                t["finished_at"] = None
+                if t.get("status") != "success":
+                    t["status"] = "queued"
+                    t["progress"] = 0
+                    t["error"] = None
+                    t["finished_at"] = None
 
+        _publish_cancel_events[batch_id] = threading.Event()
+        _publish_pause_events[batch_id] = threading.Event()
         batch["status"] = "running"
         batch["all_done"] = False
         batch["failed_clip_index"] = None
+        batch["paused_clip_index"] = None
         batch["failed_clip_name"] = None
         batch["error_message"] = None
+        snapshot = _snapshot_public_job(batch)
 
     thread = threading.Thread(
         target=_run_batch_publish_job,
@@ -903,12 +1219,117 @@ def retry_batch_publish_job(batch_id: str, skip_failed: bool = False) -> dict:
     )
     thread.start()
 
-    return dict(batch)
+    return snapshot
+
+
+def resume_publish_job(job_id: str, is_batch: Optional[bool] = None) -> dict:
+    """Resume a paused single or batch publish job from its last checkpointed stage."""
+    with _jobs_lock:
+        if is_batch is True or (is_batch is None and job_id in _batch_publish_jobs):
+            batch = _batch_publish_jobs.get(job_id)
+            if not batch:
+                raise ValueError(f"Batch publish job '{job_id}' not found")
+            if batch.get("status") != "paused":
+                raise ValueError(f"Cannot resume batch publish in '{batch.get('status')}' state")
+            request = batch.get("_request")
+            if not request:
+                raise ValueError("Original batch request configuration not found")
+
+            start_idx = batch.get("paused_clip_index")
+            if start_idx is None:
+                start_idx = batch.get("current_clip_index", 0) or 0
+            for idx in range(start_idx, len(request.clip_paths)):
+                for t in batch["clips"][idx]["targets"]:
+                    if t.get("status") != "success":
+                        t["status"] = "queued"
+                        t["progress"] = 0
+                        t["error"] = None
+
+            _publish_cancel_events[job_id] = threading.Event()
+            _publish_pause_events[job_id] = threading.Event()
+            batch["status"] = "running"
+            batch["all_done"] = False
+            batch["paused_clip_index"] = None
+            batch["error_message"] = None
+            snapshot = _snapshot_public_job(batch)
+
+            thread = threading.Thread(
+                target=_run_batch_publish_job,
+                args=(job_id, request, start_idx),
+                daemon=True,
+            )
+            thread.start()
+            return snapshot
+
+        job = _publish_jobs.get(job_id)
+        if not job:
+            raise ValueError(f"Publish job '{job_id}' not found")
+        if job.get("status") != "paused":
+            raise ValueError(f"Cannot resume publish job in '{job.get('status')}' state")
+        request = job.get("_request")
+        if not request:
+            raise ValueError("Original publish request configuration not found")
+        clip_file = Path(job["clip_path"])
+        for t in job.get("targets", []):
+            if t.get("status") != "success":
+                t["status"] = "queued"
+                t["progress"] = 0
+                t["error"] = None
+        _publish_cancel_events[job_id] = threading.Event()
+        _publish_pause_events[job_id] = threading.Event()
+        job["status"] = "uploading"
+        job["all_done"] = False
+        job["error"] = None
+        snapshot = _snapshot_public_job(job)
+
+    thread = threading.Thread(
+        target=_run_publish_job,
+        args=(job_id, request, clip_file),
+        daemon=True,
+    )
+    thread.start()
+    return snapshot
+
+
+def retry_single_publish_job(job_id: str) -> dict:
+    """Retry failed/partial targets of a single publish job without re-uploading succeeded targets."""
+    with _jobs_lock:
+        job = _publish_jobs.get(job_id)
+        if not job:
+            raise ValueError(f"Publish job '{job_id}' not found")
+        if job.get("status") not in ("failed", "partial", "error", "paused"):
+            raise ValueError(f"Cannot retry publish job in '{job.get('status')}' state")
+        request = job.get("_request")
+        if not request:
+            raise ValueError("Original publish request configuration not found")
+        clip_file = Path(job["clip_path"])
+        for t in job.get("targets", []):
+            if t.get("status") != "success":
+                t["status"] = "queued"
+                t["progress"] = 0
+                t["stage"] = "Retrying upload..."
+                t["error"] = None
+                t["finished_at"] = None
+        _publish_cancel_events[job_id] = threading.Event()
+        _publish_pause_events[job_id] = threading.Event()
+        job["status"] = "uploading"
+        job["all_done"] = False
+        job["failed_stage"] = None
+        job["error"] = None
+        snapshot = _snapshot_public_job(job)
+
+    thread = threading.Thread(
+        target=_run_publish_job,
+        args=(job_id, request, clip_file),
+        daemon=True,
+    )
+    thread.start()
+    return snapshot
 
 
 def get_batch_publish_job_status(batch_id: str) -> dict | None:
     with _jobs_lock:
         job = _batch_publish_jobs.get(batch_id)
         if job:
-            return dict(job)
+            return _snapshot_public_job(job)
     return None

@@ -13,7 +13,9 @@ import type {
   SubtitleCue,
   SubtitleStyle,
   TextOverlayConfig,
-  ViralMoment
+  ViralMoment,
+  YoutubeCookiesStatus,
+  YoutubeCookiesTestResult,
 } from '../types';
 
 const api = axios.create({
@@ -109,6 +111,18 @@ export const apiClient = {
     const res = await api.post(`/api/jobs/${encodeURIComponent(jobId)}/cancel`);
     return res.data;
   },
+  async pauseJob(jobId: string): Promise<{ success: boolean; message?: string; job?: Job }> {
+    const res = await api.post(`/api/jobs/${encodeURIComponent(jobId)}/pause`);
+    return res.data;
+  },
+  async resumeJob(jobId: string): Promise<{ success: boolean; message?: string; job?: Job }> {
+    const res = await api.post(`/api/jobs/${encodeURIComponent(jobId)}/resume`);
+    return res.data;
+  },
+  async retryJob(jobId: string): Promise<{ success: boolean; message?: string; job?: Job }> {
+    const res = await api.post(`/api/jobs/${encodeURIComponent(jobId)}/retry`);
+    return res.data;
+  },
   async deleteJob(jobId: string): Promise<{ success: boolean }> {
     const res = await api.delete(`/api/jobs/${encodeURIComponent(jobId)}`);
     return res.data;
@@ -191,6 +205,15 @@ export const apiClient = {
     const res = await api.post('/publish', payload);
     return res.data;
   },
+
+  async generatePublishCaption(payload: {
+    title: string;
+    platform: string;
+    context?: string;
+  }): Promise<{ hook: string; description: string; hashtags: string[]; formatted_caption: string }> {
+    const res = await api.post('/publish/generate-caption', payload);
+    return res.data;
+  },
   async publishBatch(payload: any): Promise<{ batch_id: string; total_clips: number }> {
     const res = await api.post('/publish/batch', payload);
     return res.data;
@@ -201,6 +224,54 @@ export const apiClient = {
   },
   async getPublishJobStatus(jobId: string): Promise<any> {
     const res = await api.get(`/publish/status/${encodeURIComponent(jobId)}`);
+    return res.data;
+  },
+  async getActivePublishJobs(): Promise<{ jobs: any[] }> {
+    const res = await api.get('/publish/jobs');
+    return res.data;
+  },
+  async cancelPublishJob(id: string, isBatch?: boolean): Promise<{ success: boolean; job?: any }> {
+    const path = isBatch
+      ? `/publish/batch/${encodeURIComponent(id)}/cancel`
+      : `/publish/${encodeURIComponent(id)}/cancel`;
+    const res = await api.post(path);
+    return res.data;
+  },
+  async pausePublishJob(id: string, isBatch?: boolean): Promise<{ success: boolean; job?: any }> {
+    const path = isBatch
+      ? `/publish/batch/${encodeURIComponent(id)}/pause`
+      : `/publish/${encodeURIComponent(id)}/pause`;
+    const res = await api.post(path);
+    return res.data;
+  },
+  async resumePublishJob(id: string, isBatch?: boolean): Promise<{ success: boolean; job?: any }> {
+    const path = isBatch
+      ? `/publish/batch/${encodeURIComponent(id)}/resume`
+      : `/publish/${encodeURIComponent(id)}/resume`;
+    const res = await api.post(path);
+    return res.data;
+  },
+  async retryPublishJob(id: string, isBatch?: boolean): Promise<{ success: boolean; job?: any }> {
+    const path = isBatch
+      ? `/publish/batch/${encodeURIComponent(id)}/retry`
+      : `/publish/${encodeURIComponent(id)}/retry`;
+    const res = await api.post(path);
+    return res.data;
+  },
+  async deletePublishJob(id: string): Promise<{ success: boolean }> {
+    const res = await api.delete(`/publish/jobs/${encodeURIComponent(id)}`);
+    return res.data;
+  },
+  async clearCompletedPublishJobs(): Promise<{ success: boolean; removed?: number }> {
+    const res = await api.delete('/publish/jobs/completed');
+    return res.data;
+  },
+  async retryBatchPublishJob(batchId: string): Promise<BatchPublishJob> {
+    const res = await api.post(`/publish/batch/${encodeURIComponent(batchId)}/retry`);
+    return res.data;
+  },
+  async skipBatchPublishJob(batchId: string): Promise<BatchPublishJob> {
+    const res = await api.post(`/publish/batch/${encodeURIComponent(batchId)}/skip`);
     return res.data;
   },
   async getPublishHistory(): Promise<{ history: PublishRecord[] }> {
@@ -282,6 +353,34 @@ export const apiClient = {
     }
     return data;
   },
+  async getSubtitleJobs(): Promise<{ jobs: SubtitleJob[] }> {
+    const res = await api.get('/api/subtitles/subtitle-jobs');
+    return res.data;
+  },
+  async cancelSubtitleJob(jobId: string): Promise<{ success: boolean }> {
+    const res = await api.post(`/api/subtitles/subtitle-jobs/${encodeURIComponent(jobId)}/cancel`);
+    return res.data;
+  },
+  async pauseSubtitleJob(jobId: string): Promise<{ success: boolean; job?: SubtitleJob }> {
+    const res = await api.post(`/api/subtitles/subtitle-jobs/${encodeURIComponent(jobId)}/pause`);
+    return res.data;
+  },
+  async resumeSubtitleJob(jobId: string): Promise<{ success: boolean; job?: SubtitleJob }> {
+    const res = await api.post(`/api/subtitles/subtitle-jobs/${encodeURIComponent(jobId)}/resume`);
+    return res.data;
+  },
+  async retrySubtitleJob(jobId: string): Promise<{ success: boolean; job?: SubtitleJob }> {
+    const res = await api.post(`/api/subtitles/subtitle-jobs/${encodeURIComponent(jobId)}/retry`);
+    return res.data;
+  },
+  async deleteSubtitleJob(jobId: string): Promise<{ success: boolean }> {
+    const res = await api.delete(`/api/subtitles/subtitle-jobs/${encodeURIComponent(jobId)}`);
+    return res.data;
+  },
+  async clearCompletedSubtitleJobs(): Promise<{ success: boolean; removed: number }> {
+    const res = await api.delete('/api/subtitles/subtitle-jobs/completed');
+    return res.data;
+  },
 
   // ----------------------------------------------------
   // AI VIRAL MOMENT DETECTION (OPUS CLIP STYLE)
@@ -295,6 +394,53 @@ export const apiClient = {
     force_refresh?: boolean;
   }): Promise<{ moments: ViralMoment[]; source_title?: string; duration?: number }> {
     const res = await api.post('/api/viral-moments/detect', payload);
+    return res.data;
+  },
+  async startViralScan(payload: {
+    url?: string;
+    source_file?: string;
+    max_moments?: number;
+    min_duration?: number;
+    max_duration?: number;
+    force_refresh?: boolean;
+  }): Promise<{ job_id: string; status: string }> {
+    const res = await api.post('/api/viral-moments/detect-async', payload);
+    return res.data;
+  },
+  async getViralScanStatus(jobId: string): Promise<{
+    job_id: string;
+    status: 'queued' | 'running' | 'completed' | 'failed';
+    progress: number;
+    stage: string;
+    message: string;
+    result?: { moments: ViralMoment[]; video_title?: string; source_file?: string; duration?: number };
+    error?: string;
+  }> {
+    const res = await api.get(`/api/viral-moments/detect-status/${encodeURIComponent(jobId)}`);
+    return res.data;
+  },
+  async listSavedViralScans(): Promise<{
+    scans: Array<{
+      video_id: string;
+      video_title: string;
+      source_file?: string;
+      duration: number;
+      total_moments: number;
+      top_score: number;
+      updated_at: number;
+    }>;
+  }> {
+    const res = await api.get('/api/viral-moments/saved/list');
+    return res.data;
+  },
+  async getCachedViralMoments(videoId: string): Promise<{
+    video_id: string;
+    video_title?: string;
+    source_file?: string;
+    duration?: number;
+    moments: ViralMoment[];
+  }> {
+    const res = await api.get(`/api/viral-moments/${encodeURIComponent(videoId)}`);
     return res.data;
   },
   async sliceViralMoments(payload: {
@@ -318,19 +464,28 @@ export const apiClient = {
   // ----------------------------------------------------
   // YOUTUBE COOKIES / BOT BYPASS
   // ----------------------------------------------------
-  async getYoutubeCookiesStatus(): Promise<{
-    configured: boolean;
-    source: string;
-    path?: string;
-    has_youtube_auth: boolean;
-    cookie_count: number;
-    message: string;
-  }> {
+  async getYoutubeCookiesStatus(): Promise<YoutubeCookiesStatus> {
     const res = await api.get('/api/youtube/cookies/status');
     return res.data;
   },
-  async uploadYoutubeCookies(cookies: string): Promise<{ success: boolean; message: string; status: any }> {
-    const res = await api.post('/api/youtube/cookies', { cookies });
+  async uploadYoutubeCookies(
+    cookies: string,
+    verifyLive = false
+  ): Promise<{ success: boolean; message: string; status: YoutubeCookiesStatus; verification?: any }> {
+    const res = await api.post('/api/youtube/cookies', { cookies, verify_live: verifyLive });
+    return res.data;
+  },
+  async testYoutubeCookies(testUrl?: string): Promise<YoutubeCookiesTestResult> {
+    const res = await api.post('/api/youtube/cookies/test', testUrl ? { test_url: testUrl } : {});
+    return res.data;
+  },
+  async deleteYoutubeCookies(): Promise<{
+    success: boolean;
+    deleted: boolean;
+    message: string;
+    status: YoutubeCookiesStatus;
+  }> {
+    const res = await api.delete('/api/youtube/cookies');
     return res.data;
   },
 
@@ -355,6 +510,30 @@ export const apiClient = {
   },
   async publishScheduledNow(scheduleId: string): Promise<any> {
     const res = await api.post(`/api/schedule/${encodeURIComponent(scheduleId)}/publish-now`);
+    return res.data;
+  },
+  async pauseScheduledPost(scheduleId: string): Promise<any> {
+    const res = await api.post(`/api/schedule/${encodeURIComponent(scheduleId)}/pause`);
+    return res.data;
+  },
+  async resumeScheduledPost(scheduleId: string): Promise<any> {
+    const res = await api.post(`/api/schedule/${encodeURIComponent(scheduleId)}/resume`);
+    return res.data;
+  },
+  async retryScheduledPost(scheduleId: string): Promise<any> {
+    const res = await api.post(`/api/schedule/${encodeURIComponent(scheduleId)}/retry`);
+    return res.data;
+  },
+  async getSchedulerStatus(): Promise<{ paused: boolean }> {
+    const res = await api.get('/api/schedule/scheduler/status');
+    return res.data;
+  },
+  async pauseScheduler(): Promise<{ success: boolean; paused: boolean }> {
+    const res = await api.post('/api/schedule/scheduler/pause');
+    return res.data;
+  },
+  async resumeScheduler(): Promise<{ success: boolean; paused: boolean }> {
+    const res = await api.post('/api/schedule/scheduler/resume');
     return res.data;
   },
 

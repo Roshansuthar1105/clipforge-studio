@@ -20,18 +20,38 @@ export interface VideoMetadata {
 
 export interface JobProgress {
   pct: number;
-  status: 'queued' | 'pending' | 'downloading' | 'slicing' | 'processing' | 'completed' | 'error' | 'failed' | 'cancelled';
+  status: 'queued' | 'pending' | 'downloading' | 'slicing' | 'processing' | 'paused' | 'completed' | 'error' | 'failed' | 'cancelled';
   msg: string;
   stage?: number;
 }
 
 export interface Job {
   id: string;
-  status: 'queued' | 'pending' | 'downloading' | 'slicing' | 'processing' | 'completed' | 'error' | 'failed' | 'cancelled';
+  kind?: 'video' | 'subtitle' | 'publish';
+  is_batch?: boolean;
+  batch_id?: string;
+  status:
+    | 'queued'
+    | 'pending'
+    | 'downloading'
+    | 'slicing'
+    | 'processing'
+    | 'uploading'
+    | 'running'
+    | 'paused'
+    | 'paused_on_failure'
+    | 'partial'
+    | 'completed'
+    | 'error'
+    | 'failed'
+    | 'cancelled';
   progress: number;
   stage_msg: string;
   message?: string;
   stage?: string;
+  last_stage?: string;
+  failed_stage?: string | null;
+  failed_clip_index?: number | null;
   stage_progress?: number;
   current_clip?: number;
   total_clips?: number;
@@ -62,8 +82,12 @@ export interface Job {
 
 export interface SubtitleJob {
   job_id: string;
-  status: 'processing' | 'completed' | 'error' | string;
+  clip_name?: string;
+  status: 'processing' | 'paused' | 'partial' | 'completed' | 'error' | 'failed' | 'cancelled' | string;
   progress: number;
+  stage?: string;
+  last_stage?: string;
+  failed_stage?: string | null;
   current_clip_progress?: number;
   current_clip_index?: number;
   total_clips?: number;
@@ -76,11 +100,14 @@ export interface SubtitleJob {
   stage_msg?: string;
   results?: Array<{ clip: string; status: string; error?: string }>;
   error?: string;
+  created_at?: string;
 }
 
 export interface BatchPublishJob {
   batch_id: string;
-  status: 'running' | 'completed' | 'paused_on_failure' | string;
+  status: 'running' | 'paused' | 'completed' | 'paused_on_failure' | string;
+  last_stage?: string;
+  failed_stage?: string | null;
   progress?: number;
   current_clip_progress?: number;
   current_clip_index?: number;
@@ -116,6 +143,7 @@ export interface ClipItem {
   part_number?: number;
   part_label?: string;
   folder_name: string;
+  folder_path?: string;
   folder_title: string;
   created_at?: string;
 }
@@ -218,6 +246,8 @@ export interface SubtitleStyle {
   text_color: string;
   primary_color?: string;
   highlight_color: string;
+  highlight_mode?: 'active_word' | 'static' | 'disabled';
+  highlight_style?: 'color' | 'pop' | 'pill';
   outline_color: string;
   outline_width: number;
   shadow_depth?: number;
@@ -318,7 +348,9 @@ export interface ScheduledPost {
   tags?: string[];
   privacy: string;
   scheduled_time: string;
-  status: 'scheduled' | 'publishing' | 'completed' | 'failed' | 'cancelled';
+  status: 'scheduled' | 'paused' | 'publishing' | 'completed' | 'failed' | 'cancelled';
+  last_stage?: string;
+  failed_stage?: string | null;
   created_at: string;
   updated_at: string;
   published_at?: string;
@@ -354,4 +386,28 @@ export interface UpdateSchedulePayload {
     [key: string]: any;
   }[];
   privacy?: string;
+}
+
+export interface YoutubeCookiesStatus {
+  authenticated_user: boolean;
+  configured: boolean;
+  source: 'user_db' | 'server_env' | 'server_browser' | 'none' | 'error' | string;
+  has_youtube_auth: boolean;
+  cookie_count: number;
+  auth_cookie_names?: string[];
+  earliest_expiry?: string | null;
+  updated_at?: string | null;
+  last_tested_at?: string | null;
+  last_test_ok?: boolean | null;
+  last_test_message?: string | null;
+  fallback_available?: boolean;
+  message: string;
+}
+
+export interface YoutubeCookiesTestResult {
+  valid: boolean;
+  tested_at: string;
+  video_title?: string | null;
+  message: string;
+  status: YoutubeCookiesStatus;
 }

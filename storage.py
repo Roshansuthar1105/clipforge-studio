@@ -24,13 +24,36 @@ HISTORY_FILE  = _DATA_DIR / "publish_history.json"
 # ──────────────────────────────────────────────────────────────────────────────
 
 _locks: dict[str, threading.Lock] = {}
+_locks_guard = threading.Lock()
 
 
 def _lock_for(path: Path) -> threading.Lock:
     key = str(path)
-    if key not in _locks:
-        _locks[key] = threading.Lock()
-    return _locks[key]
+    with _locks_guard:
+        lock = _locks.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _locks[key] = lock
+        return lock
+
+
+def _read_json_unlocked(path: Path, default: dict | None = None) -> dict:
+    if not path.exists():
+        return dict(default) if default is not None else {}
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
+        return dict(default) if default is not None else {}
+
+
+def _write_json_unlocked(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(f".{threading.get_ident()}.tmp")
+    tmp.write_text(
+        json.dumps(data, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    tmp.replace(path)
 
 
 def read_json(path: Path, default: dict | None = None) -> dict:
@@ -38,24 +61,22 @@ def read_json(path: Path, default: dict | None = None) -> dict:
     Returns `default` (or {}) when the file does not exist or is malformed.
     """
     with _lock_for(path):
-        if not path.exists():
-            return default if default is not None else {}
-        try:
-            return json.loads(path.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError):
-            return default if default is not None else {}
+        return _read_json_unlocked(path, default)
 
 
 def write_json(path: Path, data: dict) -> None:
     """Atomically write *data* to *path* as pretty-printed JSON."""
-    path.parent.mkdir(parents=True, exist_ok=True)
     with _lock_for(path):
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(
-            json.dumps(data, indent=2, ensure_ascii=False),
-            encoding="utf-8",
-        )
-        tmp.replace(path)
+        _write_json_unlocked(path, data)
+
+
+def update_json(path: Path, updater, default: dict | None = None):
+    """Atomically read, transform, and write *path* under its per-file lock."""
+    with _lock_for(path):
+        data = _read_json_unlocked(path, default)
+        result = updater(data)
+        _write_json_unlocked(path, data)
+        return result
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -93,14 +114,16 @@ def upsert_account(account: dict, user_id: str | None = None) -> None:
             db.db_upsert_account(account, user_id)
     except Exception:
         pass
-    accounts = read_json(ACCOUNTS_FILE, {"accounts": []}).get("accounts", [])
-    for i, a in enumerate(accounts):
-        if a["id"] == account["id"]:
-            accounts[i] = account
-            save_accounts(accounts)
-            return
-    accounts.append(account)
-    save_accounts(accounts)
+
+    def _apply(data: dict) -> None:
+        accounts = data.setdefault("accounts", [])
+        for i, existing in enumerate(accounts):
+            if existing.get("id") == account.get("id"):
+                accounts[i] = account
+                return
+        accounts.append(account)
+
+    update_json(ACCOUNTS_FILE, _apply, {"accounts": []})
 
 
 def delete_account(account_id: str, user_id: str | None = None) -> bool:
@@ -110,12 +133,16 @@ def delete_account(account_id: str, user_id: str | None = None) -> bool:
             db.db_delete_account(account_id, user_id)
     except Exception:
         pass
-    accounts = read_json(ACCOUNTS_FILE, {"accounts": []}).get("accounts", [])
-    new_list = [a for a in accounts if a["id"] != account_id]
-    if len(new_list) == len(accounts):
-        return False
-    save_accounts(new_list)
-    return True
+
+    def _apply(data: dict) -> bool:
+        accounts = data.get("accounts", [])
+        new_list = [a for a in accounts if a.get("id") != account_id]
+        if len(new_list) == len(accounts):
+            return False
+        data["accounts"] = new_list
+        return True
+
+    return bool(update_json(ACCOUNTS_FILE, _apply, {"accounts": []}))
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -131,21 +158,25 @@ def save_history(records: list[dict]) -> None:
 
 
 def append_history_record(record: dict) -> None:
-    records = load_history()
-    # Overwrite if same job_id already exists
-    for i, r in enumerate(records):
-        if r.get("job_id") == record.get("job_id"):
-            records[i] = record
-            save_history(records)
-            return
-    records.insert(0, record)   # newest first
-    save_history(records)
+    def _apply(data: dict) -> None:
+        records = data.setdefault("records", [])
+        job_id = record.get("job_id")
+        for i, existing in enumerate(records):
+            if existing.get("job_id") == job_id:
+                records[i] = record
+                return
+        records.insert(0, record)  # newest first
+
+    update_json(HISTORY_FILE, _apply, {"records": []})
 
 
 def delete_history_record(job_id: str) -> bool:
-    records = load_history()
-    new_list = [r for r in records if r.get("job_id") != job_id]
-    if len(new_list) == len(records):
-        return False
-    save_history(new_list)
-    return True
+    def _apply(data: dict) -> bool:
+        records = data.get("records", [])
+        new_list = [r for r in records if r.get("job_id") != job_id]
+        if len(new_list) == len(records):
+            return False
+        data["records"] = new_list
+        return True
+
+    return bool(update_json(HISTORY_FILE, _apply, {"records": []}))

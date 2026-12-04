@@ -3,6 +3,7 @@ import { X, Download, Share2, Subtitles } from 'lucide-react';
 import { useLockBodyScroll } from '../../hooks/useLockBodyScroll';
 import { apiClient } from '../../api/client';
 import type { SubtitleCue, SubtitleStyle, TextOverlayConfig } from '../../types';
+import { cleanHighlightToken, getWordPreviewState } from '../../utils/clipUtils';
 
 interface PhonePlayerModalProps {
   isOpen: boolean;
@@ -25,36 +26,56 @@ export const PhonePlayerModal: React.FC<PhonePlayerModalProps> = ({
 
   const videoRef = useRef<HTMLVideoElement>(null);
   const [currentTime, setCurrentTime] = useState(0);
+  const [isVideoPlaying, setIsVideoPlaying] = useState(false);
   const [cues, setCues] = useState<SubtitleCue[]>([]);
   const [style, setStyle] = useState<SubtitleStyle | null>(null);
   const [overlay, setOverlay] = useState<TextOverlayConfig | null>(null);
   const [isBurned, setIsBurned] = useState(false);
 
   useEffect(() => {
-    if (isOpen && videoName) {
-      setCurrentTime(0);
-      apiClient
-        .getClipSubtitles(videoName)
-        .then((data) => {
-          if (data) {
-            setCues(data.cues || []);
-            const s = data.styles || data.style;
-            if (s) {
-              setStyle(s);
-            }
-            if (data.overlays && data.overlays.length > 0) {
-              setOverlay(data.overlays[0]);
-            }
-            setIsBurned(Boolean(data.has_subtitles));
-          }
-        })
-        .catch(() => {});
-    } else {
-      setCues([]);
-      setStyle(null);
-      setOverlay(null);
-      setIsBurned(false);
-    }
+    if (!isOpen || !isVideoPlaying) return;
+    let rafId = 0;
+    const tick = () => {
+      if (videoRef.current) {
+        setCurrentTime(videoRef.current.currentTime);
+      }
+      rafId = requestAnimationFrame(tick);
+    };
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, [isOpen, isVideoPlaying]);
+
+  useEffect(() => {
+    if (!isOpen || !videoName) return;
+    let cancelled = false;
+    apiClient
+      .getClipSubtitles(videoName)
+      .then((data) => {
+        if (cancelled) return;
+        setCurrentTime(0);
+        if (data) {
+          setCues(data.cues || []);
+          const s = data.styles || data.style;
+          setStyle(s || null);
+          setOverlay(data.overlays && data.overlays.length > 0 ? data.overlays[0] : null);
+          setIsBurned(Boolean(data.has_subtitles));
+        } else {
+          setCues([]);
+          setStyle(null);
+          setOverlay(null);
+          setIsBurned(false);
+        }
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setCues([]);
+        setStyle(null);
+        setOverlay(null);
+        setIsBurned(false);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [isOpen, videoName]);
 
   if (!isOpen || !videoUrl) return null;
@@ -103,6 +124,9 @@ export const PhonePlayerModal: React.FC<PhonePlayerModalProps> = ({
                 setCurrentTime(videoRef.current.currentTime);
               }
             }}
+            onPlay={() => setIsVideoPlaying(true)}
+            onPause={() => setIsVideoPlaying(false)}
+            onEnded={() => setIsVideoPlaying(false)}
             className="w-full h-full object-cover"
           />
 
@@ -173,28 +197,35 @@ export const PhonePlayerModal: React.FC<PhonePlayerModalProps> = ({
                   textTransform: style.uppercase ? 'uppercase' : 'none',
                   paintOrder: 'stroke fill',
                   WebkitTextStroke:
-                    (style.outline_width ?? 0.5) > 0
-                      ? `${Math.max(0.3, (style.outline_width ?? 0.5) * previewScale)}px ${style.outline_color || '#000000'}`
+                    (style.outline_width ?? 3) > 0
+                      ? `${Math.max(0.6, (style.outline_width ?? 3) * previewScale * 1.35)}px ${style.outline_color || '#000000'}`
                       : 'none',
-                  textShadow: `${Math.max(0.5, 1.0 * previewScale).toFixed(1)}px ${Math.max(0.5, 1.5 * previewScale).toFixed(1)}px 1px rgba(0,0,0,0.9)`,
+                  textShadow: `${Math.max(0.8, 1.4 * previewScale).toFixed(1)}px ${Math.max(0.8, 1.8 * previewScale).toFixed(1)}px 2px rgba(0,0,0,0.92)`,
                 }}
               >
                 {activeCue.words && activeCue.words.length > 0 ? (
                   activeCue.words.map((w, wIdx) => {
-                    const isWordActive = currentTime >= w.start && currentTime <= w.end;
-                    const isHighlighted = w.is_highlighted || isWordActive;
+                    const { isHighlighted, isSpokenActive } = getWordPreviewState(w, currentTime, style);
+                    const cleanWord = cleanHighlightToken(w.word).word;
+                    const hlStyle = style.highlight_style || 'pop';
+                    const isPop = hlStyle === 'pop' && isSpokenActive;
+                    const isPill = hlStyle === 'pill' && isSpokenActive;
 
                     return (
                       <span
                         key={wIdx}
                         style={{
                           color: isHighlighted ? style.highlight_color : style.text_color,
+                          backgroundColor: isPill ? 'rgba(0,0,0,0.72)' : 'transparent',
+                          borderRadius: isPill ? '6px' : undefined,
+                          padding: isPill ? '0 4px' : undefined,
+                          transform: isPop ? 'scale(1.08)' : 'scale(1)',
                           marginRight: '5px',
                           display: 'inline-block',
-                          transition: 'color 0.05s ease',
+                          transition: 'color 0.04s linear, transform 0.08s ease-out',
                         }}
                       >
-                        {w.word}
+                        {cleanWord}
                       </span>
                     );
                   })

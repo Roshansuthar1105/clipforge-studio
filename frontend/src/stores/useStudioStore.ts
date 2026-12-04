@@ -8,6 +8,7 @@ import type {
 } from '../types';
 import { apiClient, showToast } from '../api/client';
 import { STYLE_PRESETS } from './useSubtitleStore';
+import { calculateMaxClipsForRange } from '../utils/clipUtils';
 
 export interface StudioPostConfig {
   mode: 'now' | 'native_schedule' | 'backend_schedule';
@@ -76,6 +77,21 @@ interface StudioState {
 
   // AI Viral Moments Options (Opus Clip)
   isScanningViral: boolean;
+  viralScanJobId: string | null;
+  viralScanProgress: number;
+  viralScanStage: string;
+  viralForceRefresh: boolean;
+  savedViralScans: Array<{
+    video_id: string;
+    video_title: string;
+    source_file?: string;
+    duration: number;
+    total_moments: number;
+    top_score: number;
+    updated_at: number;
+  }>;
+  loadSavedViralScans: () => Promise<void>;
+  loadCachedViralScan: (videoId: string) => Promise<void>;
   viralMoments: ViralMoment[];
   viralMaxClips: number;
   viralMinDuration: number;
@@ -146,7 +162,19 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   titleText: '',
 
   isScanningViral: false,
-  viralMoments: [],
+  viralScanJobId: null,
+  viralScanProgress: 0,
+  viralScanStage: '',
+  viralForceRefresh: false,
+  savedViralScans: [],
+  viralMoments: (() => {
+    try {
+      const raw = localStorage.getItem('clipforge_viral_moments');
+      return raw ? JSON.parse(raw) : [];
+    } catch {
+      return [];
+    }
+  })(),
   viralMaxClips: 5,
   viralMinDuration: 30,
   viralMaxDuration: 65,
@@ -222,7 +250,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
 
   setUrl: (url) => set({ url, sourceFile: extractLocalDownloadFilename(url) }),
 
-  clearUrl: () => set({
+  clearUrl: () => set((state) => ({
     url: '',
     sourceFile: null,
     metadata: null,
@@ -230,8 +258,9 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     titleText: '',
     startTime: 0,
     endTime: 0,
+    maxClips: calculateMaxClipsForRange(0, 0, state.clipLength, 300),
     viralMoments: []
-  }),
+  })),
 
   loadDownloadedVideos: async () => {
     set({ isLoadingDownloads: true });
@@ -250,6 +279,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     try {
       const meta = await apiClient.getDownloadInfo(cleanName);
       const cleanTitle = cleanVideoTitle(meta.title || cleanName);
+      const nextDuration = meta.duration || 300;
       set({
         url: meta.url || '',
         sourceFile: meta.source_file || cleanName,
@@ -257,7 +287,8 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         cached: true,
         titleText: cleanTitle,
         startTime: 0,
-        endTime: meta.duration || 300,
+        endTime: nextDuration,
+        maxClips: calculateMaxClipsForRange(0, nextDuration, get().clipLength),
         viralMoments: [],
         isLoadingPreview: false,
       });
@@ -284,6 +315,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       const cacheCheck = await apiClient.checkCache(trimmed).catch(() => ({ cached: false }));
       const cleanTitle = cleanVideoTitle(meta.title || '');
 
+      const nextDuration = meta.duration || 300;
       set({
         url: trimmed,
         sourceFile: null,
@@ -291,7 +323,8 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         cached: !!cacheCheck.cached,
         titleText: cleanTitle,
         startTime: 0,
-        endTime: meta.duration || 300,
+        endTime: nextDuration,
+        maxClips: calculateMaxClipsForRange(0, nextDuration, get().clipLength),
         viralMoments: [],
         isLoadingPreview: false,
       });
@@ -299,50 +332,159 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       showToast(`Loaded "${meta.title?.slice(0, 40)}..."`, 'info');
     } catch (err: any) {
       set({ isLoadingPreview: false });
-      showToast(err.response?.data?.detail || 'Failed to fetch video details', 'error');
+      const detail = err.response?.data?.detail || 'Failed to fetch video details';
+      if (/bot|sign in|cookies/i.test(detail)) {
+        showToast('YouTube bot check triggered. Open Accounts → Cookies (Bot Bypass) to save your YouTube cookies.', 'warning');
+      } else {
+        showToast(detail, 'error');
+      }
     }
   },
 
   setSlicingMode: (mode) => set({ slicingMode: mode }),
-  setTimelineRange: (start, end) => set({ startTime: start, endTime: end }),
-
-  setTimelinePreset: (preset) => {
-    const total = get().metadata?.duration || 300;
-    if (preset === '30s') set({ startTime: 0, endTime: Math.min(30, total) });
-    else if (preset === '60s') set({ startTime: 0, endTime: Math.min(60, total) });
-    else if (preset === '3m') set({ startTime: 0, endTime: Math.min(180, total) });
-    else if (preset === 'full') set({ startTime: 0, endTime: total });
+  setTimelineRange: (start, end) => {
+    const { clipLength, metadata } = get();
+    set({
+      startTime: start,
+      endTime: end,
+      maxClips: calculateMaxClipsForRange(start, end, clipLength, metadata?.duration || 300),
+    });
   },
 
-  setClipLength: (seconds) => set({ clipLength: seconds }),
+  setTimelinePreset: (preset) => {
+    const { metadata, clipLength } = get();
+    const total = metadata?.duration || 300;
+    let nextEnd = total;
+    if (preset === '30s') nextEnd = Math.min(30, total);
+    else if (preset === '60s') nextEnd = Math.min(60, total);
+    else if (preset === '3m') nextEnd = Math.min(180, total);
+    set({
+      startTime: 0,
+      endTime: nextEnd,
+      maxClips: calculateMaxClipsForRange(0, nextEnd, clipLength, total),
+    });
+  },
+
+  setClipLength: (seconds) => {
+    const { startTime, endTime, metadata } = get();
+    set({
+      clipLength: seconds,
+      maxClips: calculateMaxClipsForRange(startTime, endTime, seconds, metadata?.duration || 300),
+    });
+  },
   setMaxClips: (count) => set({ maxClips: count }),
   setSelectedStyle: (style) => set({ selectedStyle: style }),
   setTitleText: (titleText) => set({ titleText }),
 
   scanViralMoments: async () => {
-    const { url, sourceFile, viralMaxClips, viralMinDuration, viralMaxDuration } = get();
+    const { url, sourceFile, viralMaxClips, viralMinDuration, viralMaxDuration, viralForceRefresh } = get();
     if (!url.trim() && !sourceFile) {
       showToast('Please enter a YouTube URL or select a downloaded video first', 'warning');
       return;
     }
-    set({ isScanningViral: true });
+    set({
+      isScanningViral: true,
+      viralScanProgress: 5,
+      viralScanStage: 'Starting viral moment scan...',
+    });
     try {
-      const data = await apiClient.detectViralMoments({
+      const { job_id } = await apiClient.startViralScan({
         url: sourceFile ? undefined : url.trim(),
         source_file: sourceFile || undefined,
         max_moments: viralMaxClips,
         min_duration: viralMinDuration,
         max_duration: viralMaxDuration,
+        force_refresh: viralForceRefresh,
       });
-      set({ viralMoments: data.moments || [], isScanningViral: false });
-      showToast(`Detected ${data.moments?.length || 0} viral moments!`, 'success');
+      set({ viralScanJobId: job_id });
+
+      const pollInterval = window.setInterval(async () => {
+        try {
+          const status = await apiClient.getViralScanStatus(job_id);
+          set({
+            viralScanProgress: status.progress ?? 0,
+            viralScanStage: status.message || 'Analyzing...',
+          });
+
+          if (status.status === 'completed' && status.result) {
+            window.clearInterval(pollInterval);
+            const moments = status.result.moments || [];
+            try {
+              localStorage.setItem('clipforge_viral_moments', JSON.stringify(moments));
+            } catch {}
+            set({
+              viralMoments: moments,
+              isScanningViral: false,
+              viralScanJobId: null,
+              viralScanProgress: 100,
+              viralScanStage: 'Scan complete',
+            });
+            get().loadSavedViralScans();
+            showToast(`Detected ${moments.length} viral moments!`, 'success');
+          } else if (status.status === 'failed') {
+            window.clearInterval(pollInterval);
+            set({
+              isScanningViral: false,
+              viralScanJobId: null,
+              viralScanProgress: 0,
+              viralScanStage: '',
+            });
+            const errDetail = status.error || status.message || 'Viral moment detection failed';
+            if (/bot|sign in|cookies/i.test(errDetail)) {
+              showToast('YouTube bot check triggered. Update your cookies in Accounts → Cookies (Bot Bypass).', 'warning');
+            } else {
+              showToast(errDetail, 'error');
+            }
+          }
+        } catch (pollErr: any) {
+          window.clearInterval(pollInterval);
+          set({
+            isScanningViral: false,
+            viralScanJobId: null,
+            viralScanProgress: 0,
+            viralScanStage: '',
+          });
+          showToast(pollErr.response?.data?.detail || 'Lost connection to viral scan job', 'error');
+        }
+      }, 800);
     } catch (err: any) {
-      set({ isScanningViral: false });
+      set({
+        isScanningViral: false,
+        viralScanJobId: null,
+        viralScanProgress: 0,
+        viralScanStage: '',
+      });
       showToast(err.response?.data?.detail || 'Viral moment detection failed', 'error');
     }
   },
 
   setViralSetting: (key, val) => set({ [key]: val } as any),
+
+  loadSavedViralScans: async () => {
+    try {
+      const res = await apiClient.listSavedViralScans();
+      set({ savedViralScans: res.scans || [] });
+    } catch {
+      // ignore
+    }
+  },
+
+  loadCachedViralScan: async (videoId: string) => {
+    try {
+      const data = await apiClient.getCachedViralMoments(videoId);
+      const moments = data.moments || [];
+      try {
+        localStorage.setItem('clipforge_viral_moments', JSON.stringify(moments));
+      } catch {}
+      set({
+        viralMoments: moments,
+        ...(data.source_file ? { sourceFile: data.source_file } : {}),
+      });
+      showToast(`Loaded ${moments.length} saved viral moments!`, 'success');
+    } catch {
+      showToast('Failed to load saved viral scan', 'error');
+    }
+  },
 
   submitStudioJob: async (isPreview = false) => {
     const s = get();
@@ -362,10 +504,11 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         start_time: s.startTime,
         end_time: isPreview ? s.startTime + Math.min(30, s.clipLength) : s.endTime,
         is_preview: isPreview,
-        video_title: s.titleText || s.metadata?.title || undefined,
-        title: s.titleText || s.metadata?.title || undefined,
-        show_title: false,
-        show_parts: false,
+        video_title: s.titleText.trim() || s.metadata?.title || undefined,
+        title: s.titleText.trim(),
+        show_title: true,
+        show_parts: s.slicingMode === 'parts',
+        part_format: 'Part {part}/{total}',
       };
 
       if (s.slicingMode === 'viral' && s.viralMoments.length > 0) {

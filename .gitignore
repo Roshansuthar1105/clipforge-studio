@@ -5,6 +5,9 @@ venv/
 .env
 data/
 test_clip.mp4
+cookies.txt
+*_cookies.txt
+*.cookies.txt
 
 # Byte-compiled / optimized / DLL files
 __pycache__/
@@ -226,3 +229,16 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+
+
+
+
+
+
+
+# agents
+.agents/
+.agents/**
+.agents/**/**
+.agents/**/**/**
