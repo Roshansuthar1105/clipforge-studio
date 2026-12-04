@@ -19,7 +19,11 @@ from pydantic import BaseModel, Field
 
 import yt_dlp
 from routers.auth_router import get_current_user_optional
-from services.ytdlp_utils import yt_dlp_options_context, clean_ytdlp_error
+from services.ytdlp_utils import (
+    yt_dlp_options_context,
+    clean_ytdlp_error,
+    get_youtube_client_chains,
+)
 from services.media_utils import VIDEO_EXTENSIONS, extract_video_id, find_file_in_dir
 from services.viral_moment_service import (
     detect_viral_moments_for_video,
@@ -59,56 +63,6 @@ def _find_source_in_downloads(target_name_or_id: str) -> Optional[Path]:
         return found
     if not DOWNLOAD_DIR.exists():
         return None
-
-
-def _download_youtube_for_viral(
-    url: str,
-    video_id: Optional[str],
-    user_id: Optional[str],
-) -> tuple[Path, str, Optional[str]]:
-    """Download a YouTube source video using user-scoped yt-dlp options."""
-    DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
-    base_opts = {
-        "format": "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[height<=1080]/best",
-        "merge_output_format": "mp4",
-        "outtmpl": str(DOWNLOAD_DIR / "%(title).80s_%(id)s.%(ext)s"),
-        "noplaylist": True,
-        "restrictfilenames": True,
-        "windowsfilenames": True,
-    }
-    client_candidates = [
-        None,
-        ["android", "ios"],
-        ["web", "mweb"],
-        ["android"],
-        ["ios"],
-        ["tv", "mweb"],
-    ]
-    last_dl_err: Optional[Exception] = None
-    for dl_clients in client_candidates:
-        try:
-            with yt_dlp_options_context(
-                extra_opts=base_opts,
-                player_clients=dl_clients,
-                user_id=user_id,
-            ) as ydl_opts:
-                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                    info = ydl.extract_info(url.strip(), download=True)
-                    video_title = info.get("title", "Video Source")
-                    resolved_id = info.get("id", video_id)
-                    prepared = ydl.prepare_filename(info)
-                    target_video = Path(prepared)
-                    if not target_video.exists():
-                        target_video = target_video.with_suffix(".mp4")
-                    if not target_video.exists() and resolved_id:
-                        target_video = _find_source_in_downloads(resolved_id)
-                    if target_video and target_video.exists():
-                        return target_video, video_title, resolved_id
-        except Exception as dl_err:
-            last_dl_err = dl_err
-            continue
-
-    raise RuntimeError(clean_ytdlp_error(last_dl_err or "Unknown download failure"))
     for f in DOWNLOAD_DIR.glob("**/*.*"):
         if f.is_file() and f.suffix.lower() in VIDEO_EXTENSIONS and target_name_or_id in f.name:
             return f
@@ -123,44 +77,39 @@ def _download_youtube_for_viral(
     """Download a YouTube source video using user-scoped yt-dlp options."""
     DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
     base_opts = {
-        "format": "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[height<=1080]/best",
+        "format": "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=1080]+bestaudio/best[height<=1080]/best",
         "merge_output_format": "mp4",
         "outtmpl": str(DOWNLOAD_DIR / "%(title).80s_%(id)s.%(ext)s"),
         "noplaylist": True,
         "restrictfilenames": True,
         "windowsfilenames": True,
     }
-    client_candidates = [
-        None,
-        ["android", "ios"],
-        ["web", "mweb"],
-        ["android"],
-        ["ios"],
-        ["tv", "mweb"],
-    ]
+    client_candidates = get_youtube_client_chains()
     last_dl_err: Optional[Exception] = None
-    for dl_clients in client_candidates:
-        try:
-            with yt_dlp_options_context(
-                extra_opts=base_opts,
-                player_clients=dl_clients,
-                user_id=user_id,
-            ) as ydl_opts:
-                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                    info = ydl.extract_info(url.strip(), download=True)
-                    video_title = info.get("title", "Video Source")
-                    resolved_id = info.get("id", video_id)
-                    prepared = ydl.prepare_filename(info)
-                    target_video = Path(prepared)
-                    if not target_video.exists():
-                        target_video = target_video.with_suffix(".mp4")
-                    if not target_video.exists() and resolved_id:
-                        target_video = _find_source_in_downloads(resolved_id)
-                    if target_video and target_video.exists():
-                        return target_video, video_title, resolved_id
-        except Exception as dl_err:
-            last_dl_err = dl_err
-            continue
+    for attempt_uid, attempt_fallback in ((user_id, True), (None, False)):
+        for dl_clients in client_candidates:
+            try:
+                with yt_dlp_options_context(
+                    extra_opts=base_opts,
+                    player_clients=dl_clients,
+                    user_id=attempt_uid,
+                    allow_env_fallback=attempt_fallback,
+                ) as ydl_opts:
+                    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                        info = ydl.extract_info(url.strip(), download=True)
+                        video_title = info.get("title", "Video Source")
+                        resolved_id = info.get("id", video_id)
+                        prepared = ydl.prepare_filename(info)
+                        target_video = Path(prepared)
+                        if not target_video.exists():
+                            target_video = target_video.with_suffix(".mp4")
+                        if not target_video.exists() and resolved_id:
+                            target_video = _find_source_in_downloads(resolved_id)
+                        if target_video and target_video.exists():
+                            return target_video, video_title, resolved_id
+            except Exception as dl_err:
+                last_dl_err = dl_err
+                continue
 
     raise RuntimeError(clean_ytdlp_error(last_dl_err or "Unknown download failure"))
 

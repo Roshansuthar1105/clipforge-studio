@@ -664,28 +664,30 @@ def save_cookies_text(text: str) -> Path:
 # yt-dlp Options Builder & Ephemeral Cookie Context                  #
 # ------------------------------------------------------------------ #
 
+def get_youtube_client_chains() -> list[Optional[list[str]]]:
+    """Return ordered yt-dlp YouTube player_client fallback chains (None = yt-dlp default)."""
+    return [
+        None,
+        ["android_vr"],
+        ["visionos"],
+        ["web", "mweb"],
+        ["android", "ios"],
+        ["tv", "mweb"],
+    ]
+
+
 def _build_yt_dlp_opts(
     cookiefile_path: Optional[Path],
     browser_env: str,
     extra_opts: Optional[dict] = None,
     player_clients: Optional[list[str]] = None,
 ) -> dict:
-    has_cookie_auth = bool(cookiefile_path) or bool(browser_env)
-    if player_clients:
-        clients = player_clients
-    elif has_cookie_auth:
-        clients = ["web", "mweb", "android", "ios"]
-    else:
-        clients = ["android", "ios", "mweb"]
-
     opts: dict = {
         "quiet": True,
         "no_warnings": True,
-        "extractor_args": {
-            "youtube": {
-                "player_client": clients
-            }
-        },
+        "socket_timeout": 20,
+        "retries": 3,
+        "fragment_retries": 3,
         "subtitleslangs": ["hi-Latn", "hi", "hi-.*"],
         "http_headers": {
             "User-Agent": (
@@ -697,6 +699,10 @@ def _build_yt_dlp_opts(
         },
     }
 
+    youtube_args: dict[str, Any] = {}
+    if player_clients:
+        youtube_args["player_client"] = player_clients
+
     if cookiefile_path:
         opts["cookiefile"] = str(cookiefile_path)
     elif browser_env:
@@ -704,7 +710,10 @@ def _build_yt_dlp_opts(
 
     po_token = os.getenv("YOUTUBE_PO_TOKEN", "").strip()
     if po_token:
-        opts["extractor_args"]["youtube"]["po_token"] = [po_token]
+        youtube_args["po_token"] = [po_token]
+
+    if youtube_args:
+        opts["extractor_args"] = {"youtube": youtube_args}
 
     node_path = shutil.which("node")
     if node_path:

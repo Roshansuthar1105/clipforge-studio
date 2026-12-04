@@ -90,6 +90,7 @@ from services.ytdlp_utils import (
     yt_dlp_options_context,
     clean_ytdlp_error,
     init_cookies_from_env,
+    get_youtube_client_chains,
 )
 
 import inspect
@@ -728,37 +729,35 @@ def process_job(
                 download_success = False
                 last_dl_error = None
                 prepared_name = None
-                client_candidates = [
-                    None,  # auto-select (web/mweb if cookies, android/ios if no cookies)
-                    ["android", "ios"],
-                    ["web", "mweb"],
-                    ["android"],
-                    ["ios"],
-                    ["tv", "mweb"],
-                ]
+                client_candidates = get_youtube_client_chains()
+                auth_modes = [(user_id, True), (None, False)]
 
-                for dl_clients in client_candidates:
-                    try:
-                        with yt_dlp_options_context(
-                            extra_opts=base_dl_opts,
-                            player_clients=dl_clients,
-                            user_id=user_id,
-                        ) as current_opts:
-                            with yt_dlp.YoutubeDL(current_opts) as downloader:
-                                info = downloader.extract_info(
-                                    request.url.strip(),
-                                    download=True,
-                                )
-                                prepared_name = downloader.prepare_filename(info)
-                                download_success = True
-                                break
-                    except Exception as dl_err:
-                        if isinstance(dl_err, JobPausedError) or (pause_event and pause_event.is_set()):
-                            raise JobPausedError("Download paused by user") from dl_err
-                        if cancel_event and cancel_event.is_set():
-                            raise RuntimeError("Download cancelled by user") from dl_err
-                        last_dl_error = dl_err
-                        continue
+                for attempt_uid, attempt_fallback in auth_modes:
+                    for dl_clients in client_candidates:
+                        try:
+                            with yt_dlp_options_context(
+                                extra_opts=base_dl_opts,
+                                player_clients=dl_clients,
+                                user_id=attempt_uid,
+                                allow_env_fallback=attempt_fallback,
+                            ) as current_opts:
+                                with yt_dlp.YoutubeDL(current_opts) as downloader:
+                                    info = downloader.extract_info(
+                                        request.url.strip(),
+                                        download=True,
+                                    )
+                                    prepared_name = downloader.prepare_filename(info)
+                                    download_success = True
+                                    break
+                        except Exception as dl_err:
+                            if isinstance(dl_err, JobPausedError) or (pause_event and pause_event.is_set()):
+                                raise JobPausedError("Download paused by user") from dl_err
+                            if cancel_event and cancel_event.is_set():
+                                raise RuntimeError("Download cancelled by user") from dl_err
+                            last_dl_error = dl_err
+                            continue
+                    if download_success:
+                        break
 
                 if not download_success or not prepared_name:
                     err_msg = clean_ytdlp_error(last_dl_error or "Unknown download failure")
@@ -1705,33 +1704,31 @@ def preview_video(url: str, authorization: Optional[str] = Header(None)):
     user = get_current_user_optional(authorization)
     user_id = user["id"] if user else None
 
-    # Try client chains in order of reliability to avoid bot check challenges
-    client_chains = [
-        None,  # auto-select (web/mweb if cookies, android/ios if no cookies)
-        ["android", "ios"],
-        ["web", "mweb"],
-        ["android"],
-        ["ios"],
-        ["tv", "mweb"],
-    ]
+    # Try client chains in order of reliability (default first, then fallbacks, then cookieless)
+    client_chains = get_youtube_client_chains()
+    auth_modes = [(user_id, True), (None, False)]
 
     last_error = None
     info = None
 
-    for clients in client_chains:
-        try:
-            with yt_dlp_options_context(
-                extra_opts={"skip_download": True},
-                player_clients=clients,
-                user_id=user_id,
-            ) as ydl_opts:
-                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                    info = ydl.extract_info(url.strip(), download=False)
-                    if info and info.get("title"):
-                        break
-        except Exception as error:
-            last_error = error
-            continue
+    for attempt_uid, attempt_fallback in auth_modes:
+        for clients in client_chains:
+            try:
+                with yt_dlp_options_context(
+                    extra_opts={"skip_download": True, "ignore_no_formats_error": True},
+                    player_clients=clients,
+                    user_id=attempt_uid,
+                    allow_env_fallback=attempt_fallback,
+                ) as ydl_opts:
+                    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                        info = ydl.extract_info(url.strip(), download=False)
+                        if info and info.get("title"):
+                            break
+            except Exception as error:
+                last_error = error
+                continue
+        if info and info.get("title"):
+            break
 
     if not info:
         cleaned_msg = clean_ytdlp_error(last_error or "Could not extract video metadata")
