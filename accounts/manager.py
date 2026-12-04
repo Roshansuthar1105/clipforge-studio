@@ -193,13 +193,9 @@ def remove_account(account_id: str, user_id: Optional[str] = None) -> bool:
     return delete_account(account_id, user_id=user_id)
 
 
-def connect_youtube_from_code(
-    code: str,
-    user_id: Optional[str] = None,
-    base_url: Optional[str] = None,
-) -> dict:
+def connect_youtube_from_code(code: str, user_id: Optional[str] = None) -> dict:
     """Exchange Google OAuth code and save connected YouTube channel account."""
-    token_data = exchange_code_for_tokens(code, base_url=base_url)
+    token_data = exchange_code_for_tokens(code)
     access_token = token_data.get("access_token")
     refresh_token = token_data.get("refresh_token")
     expires_in = token_data.get("expires_in", 3600)
@@ -245,13 +241,9 @@ def connect_youtube_from_code(
     return Account(**account).to_safe_dict()
 
 
-def connect_instagram_from_code(
-    code: str,
-    user_id: Optional[str] = None,
-    base_url: Optional[str] = None,
-) -> list[dict]:
+def connect_instagram_from_code(code: str, user_id: Optional[str] = None) -> list[dict]:
     """Exchange Meta OAuth code, fetch linked IG accounts and FB pages, and store them."""
-    user_token_resp = exchange_code_for_user_token(code, base_url=base_url)
+    user_token_resp = exchange_code_for_user_token(code)
     short_token = user_token_resp.get("access_token")
 
     # Upgrade to long-lived 60-day token
