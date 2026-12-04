@@ -12,6 +12,8 @@ from google.auth.transport.requests import Request
 from googleapiclient.discovery import build
 from dotenv import load_dotenv
 
+from services.url_utils import resolve_oauth_redirect_uri
+
 ENV_PATH = Path(__file__).resolve().parent.parent / ".env"
 load_dotenv(ENV_PATH)
 
@@ -35,17 +37,21 @@ def get_google_client_secret() -> str:
     return os.getenv("GOOGLE_CLIENT_SECRET", "").strip()
 
 
-def get_google_redirect_uri() -> str:
+def get_google_redirect_uri(base_url: Optional[str] = None) -> str:
     load_dotenv(ENV_PATH, override=True)
-    return os.getenv("GOOGLE_REDIRECT_URI", "http://localhost:10000/accounts/youtube/callback").strip()
+    return resolve_oauth_redirect_uri(
+        "GOOGLE_REDIRECT_URI",
+        "/accounts/youtube/callback",
+        base_url=base_url,
+    )
 
 
-def get_youtube_auth_url(state: Optional[str] = None) -> str:
+def get_youtube_auth_url(state: Optional[str] = None, base_url: Optional[str] = None) -> str:
     client_id = get_google_client_id()
     if not client_id:
         raise ValueError("GOOGLE_CLIENT_ID is not configured in .env")
 
-    redirect_uri = get_google_redirect_uri()
+    redirect_uri = get_google_redirect_uri(base_url=base_url)
     scope = " ".join(YOUTUBE_SCOPES)
     params = {
         "client_id": client_id,
@@ -63,10 +69,10 @@ def get_youtube_auth_url(state: Optional[str] = None) -> str:
     return req.url
 
 
-def exchange_code_for_tokens(code: str) -> dict:
+def exchange_code_for_tokens(code: str, base_url: Optional[str] = None) -> dict:
     client_id = get_google_client_id()
     client_secret = get_google_client_secret()
-    redirect_uri = get_google_redirect_uri()
+    redirect_uri = get_google_redirect_uri(base_url=base_url)
 
     if not client_id or not client_secret:
         raise ValueError("Google OAuth credentials (GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET) missing")

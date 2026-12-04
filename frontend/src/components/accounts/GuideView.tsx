@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   ArrowLeft,
   BookOpen,
@@ -10,6 +10,7 @@ import {
   Loader2,
 } from 'lucide-react';
 import { useAccountsStore } from '../../stores/useAccountsStore';
+import { apiClient } from '../../api/client';
 
 interface GuideViewProps {
   onBack: () => void;
@@ -21,6 +22,27 @@ export const GuideView: React.FC<GuideViewProps> = ({ onBack, defaultTab = 'inst
   const [activeTab, setActiveTab] = useState<'instagram' | 'facebook' | 'youtube'>(defaultTab);
   const [autoToken, setAutoToken] = useState('');
   const [isConnecting, setIsConnecting] = useState(false);
+  const [youtubeRedirectUri, setYoutubeRedirectUri] = useState<string>(() => {
+    const origin = typeof window !== 'undefined' ? window.location.origin : '';
+    return origin ? `${origin}/accounts/youtube/callback` : '/accounts/youtube/callback';
+  });
+
+  useEffect(() => {
+    let active = true;
+    apiClient
+      .getOAuthConfig()
+      .then((cfg) => {
+        if (active && cfg?.youtube_redirect_uri) {
+          setYoutubeRedirectUri(cfg.youtube_redirect_uri);
+        }
+      })
+      .catch(() => {
+        // Fallback to window.location.origin already set
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const handleAutoConnect = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -282,7 +304,7 @@ export const GuideView: React.FC<GuideViewProps> = ({ onBack, defaultTab = 'inst
                 <p className="text-slate-400 pl-8 text-xs leading-relaxed">
                   Create an OAuth 2.0 Client ID (Web Application) with the authorized redirect URI:{' '}
                   <code className="text-red-300 font-mono bg-black/40 px-2 py-0.5 rounded border border-red-500/20">
-                    http://localhost:10000/accounts/youtube/callback
+                    {youtubeRedirectUri}
                   </code>.
                 </p>
               </div>

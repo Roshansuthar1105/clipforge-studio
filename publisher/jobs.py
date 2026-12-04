@@ -16,6 +16,7 @@ from dotenv import load_dotenv
 
 from storage import find_account
 from services.media_utils import extract_part_number, find_file_in_dir
+from services.url_utils import get_public_base_url, is_local_url
 from publisher.models import PublishRequest, BatchPublishRequest, TargetStatus
 from publisher.youtube_publisher import upload_to_youtube
 from publisher.instagram_publisher import publish_to_instagram_reel
@@ -282,7 +283,7 @@ def _run_publish_job(job_id: str, request: PublishRequest, clip_file: Path) -> N
             return
 
     load_dotenv(Path(__file__).resolve().parent.parent / ".env", override=True)
-    public_base = os.getenv("PUBLIC_BASE_URL", "http://localhost:10000").rstrip("/")
+    public_base = get_public_base_url()
 
     for i, target in enumerate(request.targets):
         if cancel_event.is_set():
@@ -412,7 +413,7 @@ def _run_publish_job(job_id: str, request: PublishRequest, clip_file: Path) -> N
                 except Exception as direct_err:
                     err_msg = str(direct_err)
                     print(f"[Instagram Publisher] Direct binary upload error: {err_msg}")
-                    if "localhost" in public_base or "127.0.0.1" in public_base:
+                    if is_local_url(public_base):
                         with _jobs_lock:
                             job["targets"][i]["status"] = "failed"
                             job["targets"][i]["progress"] = 0
@@ -642,7 +643,7 @@ def get_publish_job_status(job_id: str) -> dict | None:
 
 def _run_batch_publish_job(batch_id: str, request: BatchPublishRequest, start_index: int = 0) -> None:
     load_dotenv(Path(__file__).resolve().parent.parent / ".env", override=True)
-    public_base = os.getenv("PUBLIC_BASE_URL", "http://localhost:10000").rstrip("/")
+    public_base = get_public_base_url()
     cancel_event = _get_or_create_cancel_event(batch_id)
     pause_event = _get_or_create_pause_event(batch_id)
     with _jobs_lock:
@@ -863,7 +864,7 @@ def _run_batch_publish_job(batch_id: str, request: BatchPublishRequest, start_in
                             except Exception as direct_err:
                                 err_msg = str(direct_err)
                                 print(f"[Batch Instagram] Direct binary upload error (attempt {attempt}): {err_msg}")
-                                if "localhost" in public_base or "127.0.0.1" in public_base:
+                                if is_local_url(public_base):
                                     raise Exception(err_msg)
 
                         if not batch_published:
