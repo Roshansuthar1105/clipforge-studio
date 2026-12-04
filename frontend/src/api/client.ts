@@ -171,6 +171,14 @@ export const apiClient = {
     const res = await api.get('/accounts');
     return res.data;
   },
+  async getOAuthConfig(): Promise<{
+    public_base_url: string;
+    youtube_redirect_uri: string;
+    instagram_redirect_uri: string;
+  }> {
+    const res = await api.get('/accounts/oauth-config');
+    return res.data;
+  },
   async testAccountConnection(accountId: string): Promise<{ ok: boolean; status: string; message: string }> {
     const res = await api.get(`/accounts/${encodeURIComponent(accountId)}/test`);
     return res.data;

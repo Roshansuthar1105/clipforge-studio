@@ -59,10 +59,6 @@ interface PublishState {
   selectedAccountIds: Set<string>;
   title: string;
   caption: string;
-  tags: string[];
-  facebookAsReel: boolean;
-  instagramShareToFeed: boolean;
-  staggerMinutes: number;
   isDispatching: boolean;
   isPublishing: boolean;
   isPaused: boolean;
@@ -86,11 +82,6 @@ interface PublishState {
   setTitle: (title: string) => void;
   setCaption: (caption: string) => void;
   appendHashtag: (tag: string) => void;
-  addTag: (tag: string) => void;
-  removeTag: (tag: string) => void;
-  setFacebookAsReel: (val: boolean) => void;
-  setInstagramShareToFeed: (val: boolean) => void;
-  setStaggerMinutes: (mins: number) => void;
   restorePersistedPublishJob: () => void;
   startPublishPolling: (jobId: string, clipName?: string) => void;
   startBatchPublishPolling: (batchId: string, totalCount?: number, clipName?: string) => void;
@@ -101,12 +92,7 @@ interface PublishState {
   retryPausedBatch: () => Promise<boolean>;
   skipPausedBatch: () => Promise<boolean>;
   dismissPublishJob: () => void;
-  attachBatchPublishJob: (batchId: string, totalClips?: number) => void;
-  executePublish: (options?: {
-    publishAtIso?: string;
-    staggerMinutes?: number;
-    targetsOverride?: Array<{ account_id: string; platform: string }>;
-  }) => Promise<boolean>;
+  executePublish: () => Promise<boolean>;
 }
 
 const persistedInitial = getPersistedPublishJob();
@@ -117,10 +103,6 @@ export const usePublishStore = create<PublishState>((set, get) => ({
   selectedAccountIds: new Set(),
   title: '',
   caption: '',
-  tags: ['shorts', 'reels', 'viral'],
-  facebookAsReel: true,
-  instagramShareToFeed: true,
-  staggerMinutes: 60,
   isDispatching: false,
   isPublishing: Boolean(persistedInitial),
   isPaused: false,
@@ -146,10 +128,6 @@ export const usePublishStore = create<PublishState>((set, get) => ({
       clips,
       title: initialTitle,
       caption: initialTitle ? `${initialTitle}\n\n#shorts #reels #viral` : '#shorts #reels #viral',
-      tags: ['shorts', 'reels', 'viral'],
-      facebookAsReel: true,
-      instagramShareToFeed: true,
-      staggerMinutes: 60,
       isDispatching: false,
     });
   },
@@ -477,48 +455,14 @@ export const usePublishStore = create<PublishState>((set, get) => ({
     if (curr.includes(cleanTag)) return;
     set({ caption: curr ? `${curr} ${cleanTag}` : cleanTag });
   },
-  addTag: (tag) => {
-    const clean = tag.trim().replace(/^#+/, '');
-    if (!clean) return;
-    const curr = get().tags;
-    if (curr.some((t) => t.toLowerCase() === clean.toLowerCase())) return;
-    set({ tags: [...curr, clean] });
-  },
-  removeTag: (tag) => set((state) => ({ tags: state.tags.filter((t) => t !== tag) })),
-  setFacebookAsReel: (facebookAsReel) => set({ facebookAsReel }),
-  setInstagramShareToFeed: (instagramShareToFeed) => set({ instagramShareToFeed }),
-  setStaggerMinutes: (staggerMinutes) => set({ staggerMinutes }),
 
-  attachBatchPublishJob: (batchId, totalClips = 1) => {
-    if (!batchId) return;
-    set({
-      targetProgress: [],
-      currentBatchIndex: 1,
-      totalBatchCount: totalClips,
-      overallProgress: 5,
-      batchStageMsg: 'Auto-publish batch started...',
-    });
-    get().startBatchPublishPolling(batchId, totalClips, '');
-  },
-
-  executePublish: async (options) => {
-    const {
-      clips: rawClips,
-      selectedAccountIds,
-      title,
-      caption,
-      tags,
-      facebookAsReel,
-      instagramShareToFeed,
-      staggerMinutes,
-    } = get();
-    const publishAtIso = options?.publishAtIso;
-    const effectiveStagger = options?.staggerMinutes ?? staggerMinutes;
+  executePublish: async () => {
+    const { clips: rawClips, selectedAccountIds, title, caption } = get();
     if (rawClips.length === 0) {
       showToast('No clips selected to publish', 'warning');
       return false;
     }
-    if (!options?.targetsOverride && selectedAccountIds.size === 0) {
+    if (selectedAccountIds.size === 0) {
       showToast('Please select at least one social media channel', 'warning');
       return false;
     }
@@ -529,20 +473,15 @@ export const usePublishStore = create<PublishState>((set, get) => ({
     set({ isDispatching: true });
     try {
       const accounts = useAccountsStore.getState().accounts;
-      const targets =
-        options?.targetsOverride && options.targetsOverride.length > 0
-          ? options.targetsOverride
-          : Array.from(selectedAccountIds).map((accId) => {
-              const acc = accounts.find((a) => a.id === accId);
-              return {
-                account_id: accId,
-                platform: acc?.platform || 'youtube',
-              };
-            });
-      const effectiveAccountIds = targets.map((t) => t.account_id);
+      const targets = Array.from(selectedAccountIds).map((accId) => {
+        const acc = accounts.find((a) => a.id === accId);
+        return {
+          account_id: accId,
+          platform: acc?.platform || 'youtube',
+        };
+      });
 
       if (clips.length === 1) {
-        // Single clip publish (or native schedule)
         const clip = clips[0];
         const res = await apiClient.publishSingle({
           clip_path: clip.url || clip.name,
@@ -550,11 +489,7 @@ export const usePublishStore = create<PublishState>((set, get) => ({
           clip_url: clip.url,
           title,
           caption,
-          tags,
-          publish_at: publishAtIso || undefined,
-          facebook_as_reel: facebookAsReel,
-          instagram_share_to_feed: instagramShareToFeed,
-          target_account_ids: effectiveAccountIds,
+          target_account_ids: Array.from(selectedAccountIds),
           targets,
         });
 
@@ -564,32 +499,19 @@ export const usePublishStore = create<PublishState>((set, get) => ({
           targetProgress: [],
           overallProgress: 5,
           currentClipProgress: 0,
-          batchStageMsg: publishAtIso
-            ? `Native scheduling "${clip.name}" across selected channels...`
-            : `Publishing "${clip.name}" across selected channels...`,
+          batchStageMsg: `Publishing "${clip.name}" across selected channels...`,
         });
         get().startPublishPolling(res.job_id, clip.name);
-        showToast(
-          publishAtIso
-            ? 'Native schedule upload running in background — view progress in top bar or Jobs.'
-            : 'Publishing in background — view live progress in top bar or Jobs.',
-          'success'
-        );
+        showToast('Publishing in background — view live progress in top bar or Jobs.', 'success');
         window.dispatchEvent(new CustomEvent('clipforge:refresh-jobs'));
       } else {
-        // Batch sequential publish (or native schedule batch)
         const res = await apiClient.publishBatch({
           clip_paths: clips.map((c) => c.url || c.name),
           clips: clips.map((c) => ({ clip_name: c.name, clip_url: c.url })),
           title,
           title_prefix: title,
           caption,
-          tags,
-          publish_at: publishAtIso || undefined,
-          stagger_minutes: effectiveStagger,
-          facebook_as_reel: facebookAsReel,
-          instagram_share_to_feed: instagramShareToFeed,
-          target_account_ids: effectiveAccountIds,
+          target_account_ids: Array.from(selectedAccountIds),
           targets,
         });
 
@@ -601,17 +523,10 @@ export const usePublishStore = create<PublishState>((set, get) => ({
           currentClipProgress: 0,
           currentBatchIndex: 1,
           totalBatchCount: clips.length,
-          batchStageMsg: publishAtIso
-            ? `Starting native schedule upload for ${clips.length} clips...`
-            : `Starting sequential batch publish for ${clips.length} clips...`,
+          batchStageMsg: `Starting sequential batch publish for ${clips.length} clips...`,
         });
         get().startBatchPublishPolling(res.batch_id, clips.length, clips[0]?.name || '');
-        showToast(
-          publishAtIso
-            ? `Native schedule batch for ${clips.length} clips running in background — view progress in top bar or Jobs.`
-            : `Batch publishing ${clips.length} clips in background — view progress in top bar or Jobs.`,
-          'success'
-        );
+        showToast(`Batch publishing ${clips.length} clips in background — view progress in top bar or Jobs.`, 'success');
         window.dispatchEvent(new CustomEvent('clipforge:refresh-jobs'));
       }
       return true;

@@ -11,11 +11,9 @@ import {
   X,
   FolderOpen,
   RefreshCw,
-  Rocket,
 } from 'lucide-react';
 import { useStudioStore } from '@/stores/useStudioStore';
 import { useJobsStore } from '@/stores/useJobsStore';
-import { CreateAndPostModal } from './CreateAndPostModal';
 import { apiClient, showToast } from '@/api/client';
 import { calculateMaxClipsForRange } from '@/utils/clipUtils';
 import { Button } from '@/components/ui/button';
@@ -70,7 +68,6 @@ export const StudioView: React.FC = () => {
     loadSavedViralScans,
     loadCachedViralScan,
     submitStudioJob,
-    openCreateAndPostModal,
   } = useStudioStore();
 
   useEffect(() => {
@@ -172,18 +169,6 @@ export const StudioView: React.FC = () => {
                   Fetch Info
                 </>
               )}
-            </Button>
-
-            <Button
-              type="button"
-              size="lg"
-              className="h-11 rounded-2xl px-5 bg-gradient-to-r from-pink-600 via-purple-600 to-indigo-600 text-white shadow-lg shadow-pink-600/25 hover:from-pink-500 hover:to-indigo-500"
-              disabled={!hasSource}
-              onClick={openCreateAndPostModal}
-              title="Configure clips, title/part layout, subtitles, accounts, tags & schedule in one workflow"
-            >
-              <Rocket data-icon="inline-start" />
-              Create &amp; Post
             </Button>
           </form>
 
@@ -733,20 +718,7 @@ export const StudioView: React.FC = () => {
             ? `Slice ${viralMoments.length} Viral Moments`
             : 'Render All 9:16 Vertical Clips'}
         </Button>
-
-        <Button
-          type="button"
-          size="lg"
-          className="h-12 flex-1 rounded-2xl bg-gradient-to-r from-pink-600 to-purple-600 text-sm font-bold text-white shadow-xl shadow-pink-600/25 hover:from-pink-500 hover:to-purple-500"
-          onClick={openCreateAndPostModal}
-          disabled={!hasSource}
-        >
-          <Rocket data-icon="inline-start" />
-          Create &amp; Post
-        </Button>
       </div>
-
-      <CreateAndPostModal />
     </div>
   );
 };

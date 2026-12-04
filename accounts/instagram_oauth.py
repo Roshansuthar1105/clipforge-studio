@@ -9,6 +9,8 @@ from typing import Optional
 import requests
 from dotenv import load_dotenv
 
+from services.url_utils import resolve_oauth_redirect_uri
+
 ENV_PATH = Path(__file__).resolve().parent.parent / ".env"
 load_dotenv(ENV_PATH)
 
@@ -33,17 +35,21 @@ def get_meta_app_secret() -> str:
     return os.getenv("META_APP_SECRET", "").strip()
 
 
-def get_meta_redirect_uri() -> str:
+def get_meta_redirect_uri(base_url: Optional[str] = None) -> str:
     load_dotenv(ENV_PATH, override=True)
-    return os.getenv("META_REDIRECT_URI", "http://localhost:10000/accounts/instagram/callback").strip()
+    return resolve_oauth_redirect_uri(
+        "META_REDIRECT_URI",
+        "/accounts/instagram/callback",
+        base_url=base_url,
+    )
 
 
-def get_instagram_auth_url(state: Optional[str] = None) -> str:
+def get_instagram_auth_url(state: Optional[str] = None, base_url: Optional[str] = None) -> str:
     app_id = get_meta_app_id()
     if not app_id:
         raise ValueError("META_APP_ID is not configured in .env")
 
-    redirect_uri = get_meta_redirect_uri()
+    redirect_uri = get_meta_redirect_uri(base_url=base_url)
     scope = ",".join(META_SCOPES)
     params = {
         "client_id": app_id,
@@ -58,11 +64,11 @@ def get_instagram_auth_url(state: Optional[str] = None) -> str:
     return req.url
 
 
-def exchange_code_for_user_token(code: str) -> dict:
+def exchange_code_for_user_token(code: str, base_url: Optional[str] = None) -> dict:
     """Exchange OAuth code for a short-lived user access token."""
     app_id = get_meta_app_id()
     app_secret = get_meta_app_secret()
-    redirect_uri = get_meta_redirect_uri()
+    redirect_uri = get_meta_redirect_uri(base_url=base_url)
 
     if not app_id or not app_secret:
         raise ValueError("Meta credentials (META_APP_ID / META_APP_SECRET) missing")

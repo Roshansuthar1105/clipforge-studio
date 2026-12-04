@@ -5,7 +5,7 @@ routers/accounts_router.py — FastAPI endpoints for managing social media accou
 import html
 import json
 from typing import Optional
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 from pydantic import BaseModel
 
@@ -20,8 +20,9 @@ from accounts.manager import (
     check_account_health,
     sync_accounts_from_env,
 )
-from accounts.youtube_oauth import get_youtube_auth_url
-from accounts.instagram_oauth import get_instagram_auth_url
+from accounts.youtube_oauth import get_youtube_auth_url, get_google_redirect_uri
+from accounts.instagram_oauth import get_instagram_auth_url, get_meta_redirect_uri
+from services.url_utils import get_public_base_url, get_request_base_url
 
 router = APIRouter(prefix="/accounts", tags=["Accounts"])
 
@@ -146,6 +147,17 @@ def delete_single_account(account_id: str, authorization: Optional[str] = Header
     return {"success": True, "message": "Account disconnected"}
 
 
+@router.get("/oauth-config")
+def get_oauth_config(request: Request):
+    """Return active public base URL and dynamic OAuth callback URIs for this environment."""
+    req_base = get_request_base_url(request)
+    return {
+        "public_base_url": get_public_base_url(request),
+        "youtube_redirect_uri": get_google_redirect_uri(base_url=req_base),
+        "instagram_redirect_uri": get_meta_redirect_uri(base_url=req_base),
+    }
+
+
 @router.get("/{account_id}/test")
 @router.get("/{account_id}/status")
 def test_account(account_id: str, authorization: Optional[str] = Header(None)):
@@ -162,24 +174,24 @@ def test_account(account_id: str, authorization: Optional[str] = Header(None)):
 # ──────────────────────────────────────────────────────────────────────────────
 
 @router.get("/youtube/login")
-def login_youtube(authorization: Optional[str] = Header(None), user_id: Optional[str] = Query(None)):
+def login_youtube(request: Request, authorization: Optional[str] = Header(None), user_id: Optional[str] = Query(None)):
     """Redirect to Google OAuth authorization URL for popup flow."""
     try:
         user = get_current_user_optional(authorization)
         state = (user["id"] if user else None) or user_id or "global"
-        url = get_youtube_auth_url(state=state)
+        url = get_youtube_auth_url(state=state, base_url=get_request_base_url(request))
         return RedirectResponse(url=url)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
 
 @router.get("/youtube/connect")
-def connect_youtube(authorization: Optional[str] = Header(None)):
+def connect_youtube(request: Request, authorization: Optional[str] = Header(None)):
     """Return YouTube Google OAuth authorization URL with user-scoped state."""
     try:
         user = get_current_user_optional(authorization)
         state = user["id"] if user else "global"
-        url = get_youtube_auth_url(state=state)
+        url = get_youtube_auth_url(state=state, base_url=get_request_base_url(request))
         return {"auth_url": url}
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
@@ -187,6 +199,7 @@ def connect_youtube(authorization: Optional[str] = Header(None)):
 
 @router.get("/youtube/callback", response_class=HTMLResponse)
 def youtube_oauth_callback(
+    request: Request,
     code: Optional[str] = Query(None),
     state: Optional[str] = Query(None),
     error: Optional[str] = Query(None),
@@ -204,7 +217,7 @@ def youtube_oauth_callback(
         )
 
     try:
-        acc = connect_youtube_from_code(code, user_id=state)
+        acc = connect_youtube_from_code(code, user_id=state, base_url=get_request_base_url(request))
         return HTMLResponse(_popup_callback_html("youtube", True, f"Connected channel: {acc.get('alias')}"))
     except Exception as exc:
         return HTMLResponse(_popup_callback_html("youtube", False, str(exc)), status_code=500)
@@ -215,24 +228,24 @@ def youtube_oauth_callback(
 # ──────────────────────────────────────────────────────────────────────────────
 
 @router.get("/instagram/login")
-def login_instagram(authorization: Optional[str] = Header(None), user_id: Optional[str] = Query(None)):
+def login_instagram(request: Request, authorization: Optional[str] = Header(None), user_id: Optional[str] = Query(None)):
     """Redirect to Meta OAuth authorization URL for popup flow."""
     try:
         user = get_current_user_optional(authorization)
         state = (user["id"] if user else None) or user_id or "global"
-        url = get_instagram_auth_url(state=state)
+        url = get_instagram_auth_url(state=state, base_url=get_request_base_url(request))
         return RedirectResponse(url=url)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
 
 @router.get("/instagram/connect")
-def connect_instagram(authorization: Optional[str] = Header(None)):
+def connect_instagram(request: Request, authorization: Optional[str] = Header(None)):
     """Return Instagram Meta OAuth authorization URL with user-scoped state."""
     try:
         user = get_current_user_optional(authorization)
         state = user["id"] if user else "global"
-        url = get_instagram_auth_url(state=state)
+        url = get_instagram_auth_url(state=state, base_url=get_request_base_url(request))
         return {"auth_url": url}
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
@@ -240,6 +253,7 @@ def connect_instagram(authorization: Optional[str] = Header(None)):
 
 @router.get("/instagram/callback", response_class=HTMLResponse)
 def instagram_oauth_callback(
+    request: Request,
     code: Optional[str] = Query(None),
     state: Optional[str] = Query(None),
     error: Optional[str] = Query(None),
@@ -259,7 +273,7 @@ def instagram_oauth_callback(
         )
 
     try:
-        accounts = connect_instagram_from_code(code, user_id=state)
+        accounts = connect_instagram_from_code(code, user_id=state, base_url=get_request_base_url(request))
         count = len(accounts)
         names = ", ".join([a.get("alias", "") for a in accounts])
         return HTMLResponse(
