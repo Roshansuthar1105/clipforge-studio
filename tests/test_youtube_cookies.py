@@ -310,6 +310,76 @@ class TestYouTubeCookiesManagement(unittest.TestCase):
             "dQw4w9WgXcQ",
         )
 
+    def test_env_cookies_base64_and_escaped_tabs(self):
+        import base64
+
+        b64_raw = base64.urlsafe_b64encode(SYNTHETIC_NETSCAPE_COOKIES.encode("utf-8")).decode("utf-8").rstrip("=")
+        noisy_b64 = f"  {b64_raw[:20]}\n{b64_raw[20:]}  "
+        with patch.dict(os.environ, {"COOKIES_BASE64": noisy_b64, "YOUTUBE_COOKIES": ""}):
+            env_file = ytdlp_utils.init_cookies_from_env()
+            self.assertIsNotNone(env_file)
+            self.assertTrue(ytdlp_utils.is_valid_cookie_file(env_file))
+            self.assertIn("SYNTHETIC_LOGIN_TOKEN_VALUE", env_file.read_text(encoding="utf-8"))
+
+        escaped_single_line = (
+            "# Netscape HTTP Cookie File\\n"
+            ".youtube.com\\tTRUE\\t/\\tTRUE\\t1900000000\\tLOGIN_INFO\\tESCAPED_TOKEN"
+        )
+        parsed = ytdlp_utils.parse_and_validate_cookies(escaped_single_line)
+        self.assertTrue(parsed["has_youtube_auth"])
+        self.assertIn("\tLOGIN_INFO\tESCAPED_TOKEN", parsed["normalized"])
+
+    def test_js_runtimes_proxy_and_po_token_opts(self):
+        def fake_which(name):
+            return f"/usr/bin/{name}" if name in ("deno", "node") else None
+
+        old_node_proc = MagicMock(stdout="v18.19.0\n", stderr="")
+        with (
+            patch.object(ytdlp_utils.shutil, "which", side_effect=fake_which),
+            patch.object(ytdlp_utils.subprocess, "run", return_value=old_node_proc),
+            patch.dict(
+                os.environ,
+                {
+                    "YTDLP_PROXY": "http://proxy.example:8080",
+                    "YOUTUBE_PO_TOKEN": "web.gvs+tok1, mweb.gvs+tok2",
+                },
+            ),
+        ):
+            opts = ytdlp_utils._build_yt_dlp_opts(None, "")
+            self.assertEqual(opts["js_runtimes"], {"deno": {}})
+            self.assertEqual(opts["proxy"], "http://proxy.example:8080")
+            self.assertEqual(opts["extractor_args"]["youtube"]["po_token"], ["web.gvs+tok1", "mweb.gvs+tok2"])
+            self.assertIn("ejs:github", opts["remote_components"])
+
+        new_node_proc = MagicMock(stdout="v22.11.0\n", stderr="")
+        with (
+            patch.object(ytdlp_utils.shutil, "which", side_effect=fake_which),
+            patch.object(ytdlp_utils.subprocess, "run", return_value=new_node_proc),
+        ):
+            opts_new = ytdlp_utils._build_yt_dlp_opts(None, "")
+            self.assertEqual(opts_new["js_runtimes"], {"deno": {}, "node": {}})
+
+    def test_decryption_key_mismatch_surfaces_in_status(self):
+        ytdlp_utils.save_user_cookies("user_key_test", SYNTHETIC_NETSCAPE_COOKIES)
+        with patch.dict(os.environ, {"COOKIE_ENCRYPTION_KEY": "different-encryption-key-after-restart"}):
+            status = ytdlp_utils.get_user_cookies_status("user_key_test")
+            self.assertFalse(status["configured"])
+            self.assertFalse(status["has_youtube_auth"])
+            self.assertEqual(status["source"], "user_db")
+            self.assertIn("COOKIE_ENCRYPTION_KEY", status["message"])
+
+    def test_clean_ytdlp_error_distinguishes_used_cookies(self):
+        msg_with_cookies = ytdlp_utils.clean_ytdlp_error(
+            "Sign in to confirm you're not a bot",
+            cookies_were_used=True,
+        )
+        self.assertIn("Cookies Rejected or Expired", msg_with_cookies)
+        msg_without_cookies = ytdlp_utils.clean_ytdlp_error(
+            "Sign in to confirm you're not a bot",
+            cookies_were_used=False,
+        )
+        self.assertIn("[YouTube Bot Check Triggered in Deployment]", msg_without_cookies)
+
 
 if __name__ == "__main__":
     unittest.main()

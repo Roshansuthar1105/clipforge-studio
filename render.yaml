@@ -1,0 +1,12 @@
+services:
+  - type: web
+    name: clipforge-studio
+    runtime: docker
+    plan: free
+    envVars:
+      - key: DATA_DIR
+        value: /var/data
+      - key: COOKIE_ENCRYPTION_KEY
+        generateValue: true
+      - key: PYTHONUNBUFFERED
+        value: "1"

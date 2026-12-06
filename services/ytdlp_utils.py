@@ -14,6 +14,7 @@ import base64
 import hashlib
 import shutil
 import logging
+import subprocess
 import tempfile
 import threading
 import datetime
@@ -166,7 +167,14 @@ def ensure_netscape_cookie_format(text: str) -> str:
     and uses tab-delimited Netscape rows.
     Python's MozillaCookieJar rejects any file whose first line does not match `# Netscape HTTP Cookie File`.
     """
-    cleaned = text.strip().strip('"\'').replace("\r\n", "\n").replace("\r", "\n").replace("\\n", "\n")
+    cleaned = (
+        text.strip()
+        .strip('"\'')
+        .replace("\r\n", "\n")
+        .replace("\r", "\n")
+        .replace("\\n", "\n")
+        .replace("\\t", "\t")
+    )
     if not cleaned:
         return ""
 
@@ -430,6 +438,19 @@ def get_decrypted_user_cookies(user_id: Optional[str]) -> Optional[str]:
 # Server-Level Environment & Secret-File Cookie Fallback             #
 # ------------------------------------------------------------------ #
 
+def _decode_cookies_base64(b64_text: str) -> str:
+    """Decode COOKIES_BASE64 robustly, tolerating whitespace, missing padding, and URL-safe alphabet."""
+    compact = re.sub(r"\s+", "", b64_text.strip().strip('"\''))
+    if not compact:
+        return ""
+    padded = compact + ("=" * ((-len(compact)) % 4))
+    try:
+        return base64.b64decode(padded, validate=True).decode("utf-8", errors="ignore").strip()
+    except Exception:
+        normalized = padded.replace("-", "+").replace("_", "/")
+        return base64.b64decode(normalized).decode("utf-8", errors="ignore").strip()
+
+
 def init_cookies_from_env() -> Optional[Path]:
     """
     Check if YouTube cookies are passed via server environment variables
@@ -448,7 +469,7 @@ def init_cookies_from_env() -> Optional[Path]:
         b64_cookies = os.getenv("COOKIES_BASE64", "").strip()
         if not raw_cookies and b64_cookies:
             try:
-                raw_cookies = base64.b64decode(b64_cookies).decode("utf-8", errors="ignore").strip()
+                raw_cookies = _decode_cookies_base64(b64_cookies)
             except Exception as exc:
                 logger.warning("Failed to decode COOKIES_BASE64: %s", exc)
 
@@ -574,6 +595,33 @@ def get_user_cookies_status(user_id: Optional[str]) -> Dict[str, Any]:
     if is_auth_user:
         doc = _load_user_cookie_record(user_id)  # type: ignore[arg-type]
         if doc and doc.get("encrypted_cookies"):
+            decryption_ok = True
+            try:
+                decrypt_cookies_text(doc["encrypted_cookies"])
+            except ValueError:
+                decryption_ok = False
+
+            if not decryption_ok:
+                return {
+                    "authenticated_user": True,
+                    "configured": False,
+                    "source": "user_db",
+                    "has_youtube_auth": False,
+                    "cookie_count": int(doc.get("cookie_count") or 0),
+                    "auth_cookie_names": list(doc.get("auth_cookie_names") or []),
+                    "earliest_expiry": doc.get("earliest_expiry"),
+                    "updated_at": doc.get("updated_at"),
+                    "last_tested_at": doc.get("last_tested_at"),
+                    "last_test_ok": False,
+                    "last_test_message": "Decryption key mismatch on server.",
+                    "fallback_available": fallback["available"],
+                    "message": (
+                        "Saved personal cookies could not be decrypted because COOKIE_ENCRYPTION_KEY "
+                        "is missing or changed across server restarts. Set a persistent COOKIE_ENCRYPTION_KEY "
+                        "in your deployment environment and re-save your cookies."
+                    ),
+                }
+
             has_auth = bool(doc.get("has_youtube_auth"))
             expired_list = doc.get("expired_auth_cookies") or []
             if expired_list:
@@ -690,7 +738,7 @@ def get_youtube_client_chains(has_cookies: Optional[bool] = None) -> list[Option
     if has_cookies is False:
         return [
             None,
-            ["tv", "web_safari"],
+            ["tv_simply", "tv", "web_safari"],
             ["tv_downgraded", "mweb"],
             ["android", "ios"],
         ]
@@ -783,6 +831,38 @@ def _write_ephemeral_cookie_file(content: str) -> Path:
     return tmp_path
 
 
+def _detect_supported_js_runtimes() -> Dict[str, Dict[str, Any]]:
+    """
+    Detect supported JavaScript runtimes for yt-dlp EJS challenge solving.
+    Avoids replacing yt-dlp's default `deno` with an unsupported old `node` (< v22).
+    """
+    runtimes: Dict[str, Dict[str, Any]] = {}
+    if shutil.which("deno"):
+        runtimes["deno"] = {}
+    if shutil.which("bun"):
+        runtimes["bun"] = {}
+    if shutil.which("qjs"):
+        runtimes["quickjs"] = {}
+
+    node_path = shutil.which("node")
+    if node_path:
+        try:
+            proc = subprocess.run(
+                [node_path, "--version"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+            m = re.search(r"v?(\d+)\.", (proc.stdout or proc.stderr or "").strip())
+            if m and int(m.group(1)) >= 22:
+                runtimes["node"] = {}
+        except Exception:
+            pass
+
+    return runtimes
+
+
 def _build_yt_dlp_opts(
     cookiefile_path: Optional[Path],
     browser_env: str,
@@ -799,6 +879,7 @@ def _build_yt_dlp_opts(
         "http_headers": {
             "Accept-Language": "hi-IN,hi;q=0.9,en;q=0.1",
         },
+        "remote_components": ["ejs:github"],
     }
 
     youtube_args: dict[str, Any] = {}
@@ -812,14 +893,20 @@ def _build_yt_dlp_opts(
 
     po_token = os.getenv("YOUTUBE_PO_TOKEN", "").strip()
     if po_token:
-        youtube_args["po_token"] = [po_token]
+        tokens = [t.strip() for t in po_token.split(",") if t.strip()]
+        if tokens:
+            youtube_args["po_token"] = tokens
 
     if youtube_args:
         opts["extractor_args"] = {"youtube": youtube_args}
 
-    node_path = shutil.which("node")
-    if node_path:
-        opts["js_runtimes"] = {"node": {}}
+    proxy_url = (os.getenv("YTDLP_PROXY") or os.getenv("YOUTUBE_PROXY") or "").strip()
+    if proxy_url:
+        opts["proxy"] = proxy_url
+
+    js_runtimes = _detect_supported_js_runtimes()
+    if js_runtimes:
+        opts["js_runtimes"] = js_runtimes
 
     if extra_opts:
         opts.update(extra_opts)
@@ -949,7 +1036,7 @@ def verify_user_cookies_live(
             "status": get_user_cookies_status(user_id),
         }
 
-    err_text = clean_ytdlp_error(pick_most_relevant_ytdlp_error(errors, "Verification failed"))
+    err_text = clean_ytdlp_error(pick_most_relevant_ytdlp_error(errors, "Verification failed"), cookies_were_used=True)
     short_err = err_text.splitlines()[0][:240]
     _update_user_cookie_test_record(user_id, ok=False, message=short_err, tested_at=tested_at)
     return {
@@ -961,22 +1048,33 @@ def verify_user_cookies_live(
     }
 
 
-def clean_ytdlp_error(err: Exception | str) -> str:
+def clean_ytdlp_error(err: Exception | str, cookies_were_used: Optional[bool] = None) -> str:
     """Format yt-dlp error message with clear, actionable deployment instructions."""
     raw = str(err)
     clean = re.sub(r"\x1b\[[0-9;]*m", "", raw)
     clean = clean.replace("ERROR: ", "").strip()
 
     if "bot" in clean.lower() or "sign in" in clean.lower():
-        clean = (
-            f"{clean}\n\n"
-            "[YouTube Bot Check Triggered in Deployment]\n"
-            "Cloud hosts (Render, Railway, AWS, Docker) have datacenter IPs that require authentication.\n"
-            "To fix this, configure your YouTube cookies:\n"
-            "1. Log in to ClipForge Studio and open Accounts -> Cookies (Bot Bypass) to save encrypted personal cookies.\n"
-            "2. Or set the 'YOUTUBE_COOKIES' / 'COOKIES_BASE64' environment variable in your deployment dashboard.\n"
-            "3. Or mount cookies.txt at /etc/secrets/cookies.txt (Render Secret Files).\n"
-            "Tip: Export cookies in 1 click using the 'Get cookies.txt LOCALLY' Chrome/Firefox extension while signed into YouTube."
-        )
+        if cookies_were_used:
+            clean = (
+                f"{clean}\n\n"
+                "[YouTube Bot Check Triggered in Deployment (Cookies Rejected or Expired)]\n"
+                "Cookies were sent to YouTube, but YouTube still triggered bot verification.\n"
+                "How to fix:\n"
+                "1. Export fresh cookies from an Incognito/Private browser window (sign into YouTube, export with 'Get cookies.txt LOCALLY', then close the incognito window immediately so YouTube does not rotate/invalidate the session).\n"
+                "2. Update cookies in Accounts -> Cookies (Bot Bypass) (ensure COOKIE_ENCRYPTION_KEY is set on Render), or update 'YOUTUBE_COOKIES' / 'COOKIES_BASE64' / '/etc/secrets/cookies.txt'.\n"
+                "3. Optionally set 'YTDLP_PROXY' (residential proxy) or 'YOUTUBE_PO_TOKEN' in Render Environment Variables."
+            )
+        else:
+            clean = (
+                f"{clean}\n\n"
+                "[YouTube Bot Check Triggered in Deployment]\n"
+                "Cloud hosts (Render, Railway, AWS, Docker) have datacenter IPs that require authentication.\n"
+                "To fix this, configure your YouTube cookies:\n"
+                "1. Log in to ClipForge Studio and open Accounts -> Cookies (Bot Bypass) to save encrypted personal cookies (set COOKIE_ENCRYPTION_KEY in Render so they persist across restarts).\n"
+                "2. Or set the 'YOUTUBE_COOKIES' / 'COOKIES_BASE64' environment variable in your deployment dashboard.\n"
+                "3. Or mount cookies.txt at /etc/secrets/cookies.txt (Render Secret Files), or set 'YTDLP_PROXY' / 'YOUTUBE_PO_TOKEN'.\n"
+                "Tip: Export cookies from an Incognito window using 'Get cookies.txt LOCALLY' and close it immediately after exporting."
+            )
 
     return clean

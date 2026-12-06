@@ -6,6 +6,9 @@ RUN npm install
 COPY frontend/ ./
 RUN npm run build
 
+# Official Deno binary (required by yt-dlp >= 2026 EJS YouTube JS challenge solver)
+FROM denoland/deno:bin AS deno-bin
+
 # Production Python backend
 FROM python:3.12-slim
 
@@ -19,8 +22,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     fonts-dejavu-core \
     fonts-liberation \
     ca-certificates \
-    nodejs \
     && rm -rf /var/lib/apt/lists/*
+
+COPY --from=deno-bin /deno /usr/local/bin/deno
 
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt

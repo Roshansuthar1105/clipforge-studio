@@ -122,7 +122,7 @@ def _download_youtube_for_viral(
                 continue
 
     best_err = pick_most_relevant_ytdlp_error(dl_errors, "Unknown download failure")
-    raise RuntimeError(clean_ytdlp_error(best_err))
+    raise RuntimeError(clean_ytdlp_error(best_err, cookies_were_used=len(attempt_plan) > 1))
 
 
 def _normalize_viral_headings(moments: List[Dict[str, Any]]) -> List[Dict[str, Any]]:

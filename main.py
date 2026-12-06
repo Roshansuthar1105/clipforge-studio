@@ -779,7 +779,7 @@ def process_job(
 
                 if not download_success or not prepared_name:
                     best_err = pick_most_relevant_ytdlp_error(dl_errors, "Unknown download failure")
-                    err_msg = clean_ytdlp_error(best_err)
+                    err_msg = clean_ytdlp_error(best_err, cookies_were_used=len(attempt_plan) > 1)
                     raise RuntimeError(f"Download failed: {err_msg}")
 
                 # yt-dlp may change the extension after merging streams.
@@ -1769,7 +1769,7 @@ def preview_video(url: str, authorization: Optional[str] = Header(None)):
 
     if not info:
         best_err = pick_most_relevant_ytdlp_error(errors, "Could not extract video metadata")
-        cleaned_msg = clean_ytdlp_error(best_err)
+        cleaned_msg = clean_ytdlp_error(best_err, cookies_were_used=len(attempt_plan) > 1)
         raise HTTPException(
             status_code=400,
             detail=f"Unable to load preview for this video: {cleaned_msg[:400]}",
