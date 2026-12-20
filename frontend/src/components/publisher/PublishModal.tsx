@@ -1,57 +1,126 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   X,
   Share2,
   Loader2,
   Calendar,
   Zap,
-  Clock,
   Check,
   Sparkles,
 } from 'lucide-react';
 import { usePublishStore } from '../../stores/usePublishStore';
 import { useAccountsStore } from '../../stores/useAccountsStore';
-import { useScheduleStore } from '../../stores/useScheduleStore';
 import { apiClient, showToast } from '../../api/client';
 import { useLockBodyScroll } from '../../hooks/useLockBodyScroll';
 import { toLocalDateTimeInputValue } from '../../utils/clipUtils';
+import {
+  computeSchedulePreviewDates,
+  validateNativeScheduleDates,
+} from '../../utils/scheduleUtils';
+import { ScheduleConfigPanel } from './ScheduleConfigPanel';
+import type { Account, IntervalUnit, NativeScheduleStrategy } from '../../types';
+import type { PublishItem, NativeScheduleExecuteOptions } from '../../stores/usePublishStore';
 
-export const PublishModal: React.FC = () => {
-  const {
-    modalOpen,
-    closePublishModal,
-    clips,
-    selectedAccountIds,
-    toggleAccountSelection,
-    title,
-    setTitle,
-    caption,
-    setCaption,
-    appendHashtag,
-    isDispatching,
-    executePublish,
-  } = usePublishStore();
+interface PublishModalContentProps {
+  initialMode: 'now' | 'schedule';
+  clips: PublishItem[];
+  accounts: Account[];
+  selectedAccountIds: Set<string>;
+  toggleAccountSelection: (accountId: string) => void;
+  title: string;
+  setTitle: (title: string) => void;
+  caption: string;
+  setCaption: (caption: string) => void;
+  appendHashtag: (tag: string) => void;
+  isDispatching: boolean;
+  closePublishModal: () => void;
+  executePublish: (options?: NativeScheduleExecuteOptions) => Promise<boolean>;
+}
 
-  useLockBodyScroll(modalOpen);
-
-  const { accounts } = useAccountsStore();
-  const { createSchedule } = useScheduleStore();
-
-  // Mode: 'now' vs 'schedule'
-  const [publishMode, setPublishMode] = useState<'now' | 'schedule'>('now');
-
-  const [scheduledDateTime, setScheduledDateTime] = useState<string>(() => toLocalDateTimeInputValue());
-  const [isScheduling, setIsScheduling] = useState(false);
+const PublishModalContent: React.FC<PublishModalContentProps> = ({
+  initialMode,
+  clips,
+  accounts,
+  selectedAccountIds,
+  toggleAccountSelection,
+  title,
+  setTitle,
+  caption,
+  setCaption,
+  appendHashtag,
+  isDispatching,
+  closePublishModal,
+  executePublish,
+}) => {
+  const [publishMode, setPublishMode] = useState<'now' | 'schedule'>(initialMode || 'now');
+  const [strategy, setStrategy] = useState<NativeScheduleStrategy>('same_time');
+  const [scheduledDateTime, setScheduledDateTime] = useState<string>(() =>
+    toLocalDateTimeInputValue(new Date(Date.now() + 30 * 60 * 1000))
+  );
+  const [intervalValue, setIntervalValue] = useState<number>(2);
+  const [intervalUnit, setIntervalUnit] = useState<IntervalUnit>('hours');
+  const [dailySlots, setDailySlots] = useState<string[]>(['10:00', '15:00', '20:00']);
+  const [customDateTimes, setCustomDateTimes] = useState<string[]>(() => {
+    const def = toLocalDateTimeInputValue(new Date(Date.now() + 30 * 60 * 1000));
+    return clips.map(() => def);
+  });
+  const [reverseOrder, setReverseOrder] = useState<boolean>(false);
+  const [jitterMinutes, setJitterMinutes] = useState<number>(0);
+  const [ytOffsetMinutes, setYtOffsetMinutes] = useState<number>(0);
+  const [fbOffsetMinutes, setFbOffsetMinutes] = useState<number>(0);
+  const [fbAsReel, setFbAsReel] = useState<boolean>(true);
+  const [ytMadeForKids, setYtMadeForKids] = useState<boolean>(false);
   const [isGeneratingCaption, setIsGeneratingCaption] = useState(false);
 
-  if (!modalOpen) return null;
+  const selectedAccs = useMemo(
+    () => accounts.filter((a) => selectedAccountIds.has(a.id)),
+    [accounts, selectedAccountIds]
+  );
+  const hasYoutube = selectedAccs.some((a) => a.platform === 'youtube');
+  const hasFacebook = selectedAccs.some((a) => a.platform === 'facebook');
+  const hasInstagram = selectedAccs.some((a) => a.platform === 'instagram');
+
+  const previewDates = useMemo(
+    () =>
+      computeSchedulePreviewDates({
+        count: clips.length,
+        strategy,
+        startDateTimeLocal: scheduledDateTime,
+        intervalValue,
+        intervalUnit,
+        dailySlots,
+        customDateTimes,
+      }),
+    [clips.length, strategy, scheduledDateTime, intervalValue, intervalUnit, dailySlots, customDateTimes]
+  );
+
+  const scheduleValidation = useMemo(
+    () =>
+      publishMode === 'schedule'
+        ? validateNativeScheduleDates(previewDates, {
+            hasYoutube,
+            hasFacebook,
+            hasInstagram,
+            fbAsReel,
+            platformOffsetsMinutes: { youtube: ytOffsetMinutes, facebook: fbOffsetMinutes },
+          })
+        : { errors: [], warnings: [] },
+    [publishMode, previewDates, hasYoutube, hasFacebook, hasInstagram, fbAsReel, ytOffsetMinutes, fbOffsetMinutes]
+  );
 
   const HASHTAG_PRESETS = ['shorts', 'reels', 'viral', 'trending', 'fyp', 'clipforge'];
+
+  const handleDeselectInstagram = () => {
+    for (const acc of selectedAccs) {
+      if (acc.platform === 'instagram') {
+        toggleAccountSelection(acc.id);
+      }
+    }
+  };
 
   const handleGenerateAiCaption = async () => {
     setIsGeneratingCaption(true);
     try {
-      const selectedAccs = accounts.filter((a) => selectedAccountIds.has(a.id));
       const hasIg = selectedAccs.some((a) => a.platform === 'instagram');
       const platform = hasIg ? 'instagram' : 'youtube';
       const baseTitle =
@@ -81,53 +150,42 @@ export const PublishModal: React.FC = () => {
     }
 
     if (publishMode === 'now') {
-      await executePublish();
-    } else {
-      // Schedule mode
-      if (!scheduledDateTime) {
-        showToast('Please select a valid scheduled date & time', 'warning');
-        return;
-      }
-
-      setIsScheduling(true);
-      const isoTime = new Date(scheduledDateTime).toISOString();
-
-      const targets = Array.from(selectedAccountIds).map((accId) => {
-        const acc = accounts.find((a) => a.id === accId);
-        return {
-          account_id: accId,
-          platform: acc?.platform || 'youtube',
-        };
-      });
-
-      // Schedule each selected clip
-      let successCount = 0;
-      for (let i = 0; i < clips.length; i++) {
-        const clip = clips[i];
-        let schedTitle = title || clip.name.replace(/\.[^/.]+$/, '').replace(/_/g, ' ');
-        if (clips.length > 1) {
-          if (schedTitle.includes('{part}') || schedTitle.includes('{n}')) {
-            schedTitle = schedTitle.replace(/\{part\}|\{n\}/gi, String(i + 1));
-          } else if (!schedTitle.toLowerCase().endsWith(`part ${i + 1}`)) {
-            schedTitle = `${schedTitle.trim()} - Part ${i + 1}`;
-          }
-        }
-        const ok = await createSchedule({
-          clip_path: clip.name,
-          targets,
-          title: schedTitle,
-          caption: caption.replace(/\{part\}|\{n\}/gi, String(i + 1)),
-          privacy: 'public',
-          scheduled_time: isoTime,
-        });
-        if (ok) successCount++;
-      }
-
-      setIsScheduling(false);
-      if (successCount > 0) {
-        closePublishModal();
-      }
+      await executePublish({ scheduleMode: 'immediate', fbAsReel, ytMadeForKids });
+      return;
     }
+
+    if (scheduleValidation.errors.length > 0) {
+      showToast(scheduleValidation.errors[0], 'warning');
+      return;
+    }
+
+    const orderedClips = reverseOrder ? [...clips].reverse() : clips;
+    const baseIso = new Date(scheduledDateTime).toISOString();
+    const clipSchedules =
+      strategy === 'custom'
+        ? orderedClips.map((c, idx) => ({
+            clip_path: c.url || c.name,
+            scheduled_publish_at: new Date(customDateTimes[idx] || scheduledDateTime).toISOString(),
+          }))
+        : undefined;
+
+    await executePublish({
+      scheduleMode: strategy,
+      scheduledPublishAt: baseIso,
+      intervalValue,
+      intervalUnit,
+      dailySlots,
+      utcOffsetMinutes: -new Date().getTimezoneOffset(),
+      jitterMinutes,
+      platformOffsetsMinutes: {
+        youtube: ytOffsetMinutes,
+        facebook: fbOffsetMinutes,
+      },
+      clipSchedules,
+      preserveOrder: reverseOrder,
+      fbAsReel,
+      ytMadeForKids,
+    });
   };
 
   return (
@@ -207,29 +265,49 @@ export const PublishModal: React.FC = () => {
                   <Calendar className="w-4 h-4" />
                 </div>
                 <div>
-                  <div className="text-xs font-bold text-white">Schedule for Later</div>
-                  <div className="text-[11px] text-slate-400">Auto-publish at specific time</div>
+                  <div className="text-xs font-bold text-white">Schedule on Platform</div>
+                  <div className="text-[11px] text-slate-400">Upload now for YT &amp; FB future release</div>
                 </div>
               </button>
             </div>
           </div>
 
-          {/* Schedule Date & Time Picker */}
+          {/* Native Platform Schedule Configurator */}
           {publishMode === 'schedule' && (
-            <div className="p-4 rounded-2xl border border-purple-500/30 bg-purple-950/20 animate-in fade-in space-y-2.5">
-              <div className="flex items-center gap-2 text-xs font-bold text-purple-300">
-                <Clock className="w-4 h-4 text-purple-400" /> Pick Auto-Publish Date & Time (Local Time)
-              </div>
-              <input
-                type="datetime-local"
-                className="glass-input text-xs w-full font-mono"
-                value={scheduledDateTime}
-                onChange={(e) => setScheduledDateTime(e.target.value)}
-              />
-              <p className="text-[11px] text-slate-400">
-                ClipForge Studio's background auto-scheduler will automatically trigger and upload this clip to your selected channels when this time arrives.
-              </p>
-            </div>
+            <ScheduleConfigPanel
+              clips={clips}
+              title={title}
+              strategy={strategy}
+              setStrategy={setStrategy}
+              startDateTime={scheduledDateTime}
+              setStartDateTime={setScheduledDateTime}
+              intervalValue={intervalValue}
+              setIntervalValue={setIntervalValue}
+              intervalUnit={intervalUnit}
+              setIntervalUnit={setIntervalUnit}
+              dailySlots={dailySlots}
+              setDailySlots={setDailySlots}
+              customDateTimes={customDateTimes}
+              setCustomDateTimes={setCustomDateTimes}
+              reverseOrder={reverseOrder}
+              setReverseOrder={setReverseOrder}
+              jitterMinutes={jitterMinutes}
+              setJitterMinutes={setJitterMinutes}
+              ytOffsetMinutes={ytOffsetMinutes}
+              setYtOffsetMinutes={setYtOffsetMinutes}
+              fbOffsetMinutes={fbOffsetMinutes}
+              setFbOffsetMinutes={setFbOffsetMinutes}
+              fbAsReel={fbAsReel}
+              setFbAsReel={setFbAsReel}
+              ytMadeForKids={ytMadeForKids}
+              setYtMadeForKids={setYtMadeForKids}
+              hasYoutube={hasYoutube}
+              hasFacebook={hasFacebook}
+              hasInstagram={hasInstagram}
+              onDeselectInstagram={handleDeselectInstagram}
+              previewDates={previewDates}
+              validation={scheduleValidation}
+            />
           )}
 
           {/* Destination Channels */}
@@ -247,13 +325,18 @@ export const PublishModal: React.FC = () => {
                   const isSelected = selectedAccountIds.has(acc.id);
                   const channelTitle = acc.alias || acc.name || acc.channel_title || acc.page_name || acc.account_name || 'Channel';
                   const platformLabel = acc.platform === 'youtube' ? 'YouTube Shorts' : acc.platform === 'facebook' ? 'Facebook Reels' : 'Instagram Reels';
+                  const unsupportedInSchedule = publishMode === 'schedule' && acc.platform === 'instagram';
 
                   return (
                     <div
                       key={acc.id}
                       className={`p-3.5 rounded-2xl border flex items-center gap-3 cursor-pointer transition-all ${
-                        isSelected
+                        unsupportedInSchedule && isSelected
+                          ? 'border-rose-500/70 bg-rose-950/30 text-white'
+                          : isSelected
                           ? 'border-indigo-500 bg-indigo-950/40 text-white shadow-md shadow-indigo-500/10'
+                          : unsupportedInSchedule
+                          ? 'border-white/5 bg-slate-900/20 text-slate-500 opacity-75 hover:opacity-100'
                           : 'border-white/10 bg-slate-900/40 text-slate-400 hover:text-white hover:border-white/20'
                       }`}
                       onClick={() => toggleAccountSelection(acc.id)}
@@ -278,8 +361,13 @@ export const PublishModal: React.FC = () => {
                         <div className="text-xs font-bold truncate text-white" title={channelTitle}>
                           {channelTitle}
                         </div>
-                        <div className="text-[10px] text-slate-400 mt-0.5">
-                          {platformLabel}
+                        <div className="text-[10px] text-slate-400 mt-0.5 flex items-center gap-1.5">
+                          <span>{platformLabel}</span>
+                          {unsupportedInSchedule && (
+                            <span className="px-1.5 py-0.2 rounded bg-rose-500/20 text-rose-300 text-[9px] font-semibold">
+                              No Native Schedule
+                            </span>
+                          )}
                         </div>
                       </div>
                     </div>
@@ -401,25 +489,29 @@ export const PublishModal: React.FC = () => {
           </button>
           <button
             type="button"
-            className={`px-5 py-2 rounded-xl text-xs font-bold text-white shadow-lg transition-all cursor-pointer flex items-center gap-1.5 ${
+            className={`px-5 py-2 rounded-xl text-xs font-bold text-white shadow-lg transition-all cursor-pointer flex items-center gap-1.5 disabled:opacity-50 disabled:cursor-not-allowed ${
               publishMode === 'schedule'
                 ? 'bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-500 hover:to-indigo-500 shadow-purple-500/20'
                 : 'bg-gradient-to-r from-pink-600 to-rose-600 hover:from-pink-500 hover:to-rose-500 shadow-pink-500/20'
             }`}
             onClick={handleAction}
-            disabled={isDispatching || isScheduling || selectedAccountIds.size === 0}
+            disabled={
+              isDispatching ||
+              selectedAccountIds.size === 0 ||
+              (publishMode === 'schedule' && scheduleValidation.errors.length > 0)
+            }
           >
-            {isDispatching || isScheduling ? (
+            {isDispatching ? (
               <>
                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                {publishMode === 'schedule' ? 'Scheduling...' : 'Starting...'}
+                {publishMode === 'schedule' ? 'Starting Upload...' : 'Starting...'}
               </>
             ) : publishMode === 'schedule' ? (
               <>
                 <Calendar className="w-3.5 h-3.5" />
                 {clips.length > 1
-                  ? `Schedule ${clips.length} Clips`
-                  : 'Schedule Auto-Publish'}
+                  ? `Upload & Schedule ${clips.length} Clips`
+                  : 'Upload & Schedule'}
               </>
             ) : (
               <>
@@ -433,5 +525,48 @@ export const PublishModal: React.FC = () => {
         </div>
       </div>
     </div>
+  );
+};
+
+export const PublishModal: React.FC = () => {
+  const {
+    modalOpen,
+    initialMode,
+    closePublishModal,
+    clips,
+    selectedAccountIds,
+    toggleAccountSelection,
+    title,
+    setTitle,
+    caption,
+    setCaption,
+    appendHashtag,
+    isDispatching,
+    executePublish,
+  } = usePublishStore();
+
+  useLockBodyScroll(modalOpen);
+  const { accounts } = useAccountsStore();
+
+  if (!modalOpen) return null;
+
+  const modalKey = `${initialMode}-${clips.map((c) => c.name).join('|')}`;
+  return (
+    <PublishModalContent
+      key={modalKey}
+      initialMode={initialMode}
+      clips={clips}
+      accounts={accounts}
+      selectedAccountIds={selectedAccountIds}
+      toggleAccountSelection={toggleAccountSelection}
+      title={title}
+      setTitle={setTitle}
+      caption={caption}
+      setCaption={setCaption}
+      appendHashtag={appendHashtag}
+      isDispatching={isDispatching}
+      closePublishModal={closePublishModal}
+      executePublish={executePublish}
+    />
   );
 };

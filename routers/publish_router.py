@@ -38,6 +38,8 @@ def publish_clip(request: PublishRequest):
         return job
     except FileNotFoundError as fnf:
         raise HTTPException(status_code=404, detail=str(fnf))
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc))
 
@@ -56,6 +58,10 @@ def publish_batch_clips(request: BatchPublishRequest):
     try:
         batch_job = start_batch_publish_job(request)
         return batch_job
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    except FileNotFoundError as fnf:
+        raise HTTPException(status_code=404, detail=str(fnf))
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc))
 

@@ -197,7 +197,12 @@ export interface PublishTargetStatus {
   url?: string | null;
   error?: string | null;
   finished_at?: string | null;
+  scheduled_for?: string | null;
+  scheduling_mode?: 'native_platform' | 'local_fallback' | 'immediate' | string | null;
 }
+
+export type NativeScheduleStrategy = 'same_time' | 'interval' | 'daily_slots' | 'custom';
+export type IntervalUnit = 'minutes' | 'hours' | 'days';
 
 export interface PublishRecord {
   job_id: string;
@@ -208,6 +213,8 @@ export interface PublishRecord {
   title?: string;
   caption?: string;
   privacy?: string;
+  scheduled_for?: string | null;
+  schedule_mode?: string | null;
   started_at?: string;
   finished_at?: string;
   status?: 'published' | 'completed' | 'failed' | 'in_progress' | 'partial' | string;

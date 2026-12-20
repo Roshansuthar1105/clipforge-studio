@@ -177,7 +177,7 @@ export const App: React.FC = () => {
           <LibraryView
             onOpenPhonePlayer={handleOpenPhonePlayer}
             onOpenSubtitleStudio={handleOpenSubtitleStudio}
-            onOpenPublishModal={(clips) => openPublishModal(clips)}
+            onOpenPublishModal={(clips, mode) => openPublishModal(clips, mode)}
             onOpenViralModal={(sourceFile) => handleOpenViralView(sourceFile, undefined)}
             onSliceInStudio={handleSliceInStudio}
           />

@@ -1,7 +1,7 @@
 import { create } from 'zustand';
 import { apiClient, showToast } from '../api/client';
 import { useAccountsStore } from './useAccountsStore';
-import type { PublishTargetStatus } from '../types';
+import type { IntervalUnit, NativeScheduleStrategy, PublishTargetStatus } from '../types';
 import { cleanBaseClipTitle, sortClipsByPart } from '../utils/clipUtils';
 
 const ACTIVE_PUBLISH_STORAGE_KEY = 'clipforge_active_publish_job';
@@ -53,8 +53,30 @@ export interface PublishItem {
   thumb?: string;
 }
 
+export interface NativeScheduleExecuteOptions {
+  scheduleMode?: 'immediate' | NativeScheduleStrategy;
+  scheduledPublishAt?: string;
+  intervalValue?: number;
+  intervalUnit?: IntervalUnit;
+  dailySlots?: string[];
+  utcOffsetMinutes?: number;
+  jitterMinutes?: number;
+  platformOffsetsMinutes?: Record<string, number>;
+  clipSchedules?: Array<{
+    clip_path: string;
+    scheduled_publish_at?: string;
+    title?: string;
+    caption?: string;
+  }>;
+  preserveOrder?: boolean;
+  fbAsReel?: boolean;
+  ytMadeForKids?: boolean;
+  ytTags?: string[];
+}
+
 interface PublishState {
   modalOpen: boolean;
+  initialMode: 'now' | 'schedule';
   clips: PublishItem[];
   selectedAccountIds: Set<string>;
   title: string;
@@ -76,7 +98,7 @@ interface PublishState {
   batchStageMsg: string;
 
   // Actions
-  openPublishModal: (clips: PublishItem[]) => void;
+  openPublishModal: (clips: PublishItem[], initialMode?: 'now' | 'schedule') => void;
   closePublishModal: () => void;
   toggleAccountSelection: (accountId: string) => void;
   setTitle: (title: string) => void;
@@ -92,13 +114,14 @@ interface PublishState {
   retryPausedBatch: () => Promise<boolean>;
   skipPausedBatch: () => Promise<boolean>;
   dismissPublishJob: () => void;
-  executePublish: () => Promise<boolean>;
+  executePublish: (options?: NativeScheduleExecuteOptions) => Promise<boolean>;
 }
 
 const persistedInitial = getPersistedPublishJob();
 
 export const usePublishStore = create<PublishState>((set, get) => ({
   modalOpen: false,
+  initialMode: 'now',
   clips: [],
   selectedAccountIds: new Set(),
   title: '',
@@ -119,12 +142,13 @@ export const usePublishStore = create<PublishState>((set, get) => ({
   totalBatchCount: persistedInitial?.totalCount || 1,
   batchStageMsg: persistedInitial ? 'Reconnecting to background publish job...' : '',
 
-  openPublishModal: (rawClips) => {
+  openPublishModal: (rawClips, initialMode = 'now') => {
     const clips = sortClipsByPart(rawClips);
     const first = clips[0];
     const initialTitle = first ? cleanBaseClipTitle(first.name) : '';
     set({
       modalOpen: true,
+      initialMode,
       clips,
       title: initialTitle,
       caption: initialTitle ? `${initialTitle}\n\n#shorts #reels #viral` : '#shorts #reels #viral',
@@ -456,7 +480,7 @@ export const usePublishStore = create<PublishState>((set, get) => ({
     set({ caption: curr ? `${curr} ${cleanTag}` : cleanTag });
   },
 
-  executePublish: async () => {
+  executePublish: async (options) => {
     const { clips: rawClips, selectedAccountIds, title, caption } = get();
     if (rawClips.length === 0) {
       showToast('No clips selected to publish', 'warning');
@@ -467,30 +491,52 @@ export const usePublishStore = create<PublishState>((set, get) => ({
       return false;
     }
 
-    // Ensure clips are strictly sorted ascending by part number (Part 1 to Part N)
-    const clips = sortClipsByPart(rawClips);
+    const isNativeSchedule = Boolean(options?.scheduleMode && options.scheduleMode !== 'immediate');
+    // Ensure clips are strictly sorted ascending by part number unless custom order was requested
+    const clips = options?.preserveOrder ? [...rawClips] : sortClipsByPart(rawClips);
 
     set({ isDispatching: true });
     try {
       const accounts = useAccountsStore.getState().accounts;
       const targets = Array.from(selectedAccountIds).map((accId) => {
         const acc = accounts.find((a) => a.id === accId);
-        return {
+        const platform = acc?.platform || 'youtube';
+        const baseTarget: Record<string, any> = {
           account_id: accId,
-          platform: acc?.platform || 'youtube',
+          platform,
         };
+        if (platform === 'facebook') {
+          baseTarget.facebook_config = {
+            title,
+            description: caption,
+            as_reel: options?.fbAsReel ?? true,
+          };
+        } else if (platform === 'youtube') {
+          baseTarget.youtube_config = {
+            title,
+            description: caption,
+            tags: options?.ytTags && options.ytTags.length > 0 ? options.ytTags : ['Shorts', 'ClipForge'],
+            privacy: isNativeSchedule ? 'private' : 'public',
+            made_for_kids: options?.ytMadeForKids ?? false,
+          };
+        }
+        return baseTarget;
       });
 
       if (clips.length === 1) {
         const clip = clips[0];
+        const singleOverride = options?.clipSchedules?.[0];
+        const singleSchedIso = singleOverride?.scheduled_publish_at || options?.scheduledPublishAt;
+
         const res = await apiClient.publishSingle({
           clip_path: clip.url || clip.name,
           clip_name: clip.name,
           clip_url: clip.url,
-          title,
-          caption,
+          title: singleOverride?.title || title,
+          caption: singleOverride?.caption || caption,
           target_account_ids: Array.from(selectedAccountIds),
           targets,
+          ...(isNativeSchedule && singleSchedIso ? { scheduled_publish_at: singleSchedIso } : {}),
         });
 
         set({
@@ -499,10 +545,17 @@ export const usePublishStore = create<PublishState>((set, get) => ({
           targetProgress: [],
           overallProgress: 5,
           currentClipProgress: 0,
-          batchStageMsg: `Publishing "${clip.name}" across selected channels...`,
+          batchStageMsg: isNativeSchedule
+            ? `Uploading & scheduling "${clip.name}" on selected platforms...`
+            : `Publishing "${clip.name}" across selected channels...`,
         });
         get().startPublishPolling(res.job_id, clip.name);
-        showToast('Publishing in background — view live progress in top bar or Jobs.', 'success');
+        showToast(
+          isNativeSchedule
+            ? 'Uploading & scheduling on platform(s) — view progress in top bar or Jobs.'
+            : 'Publishing in background — view live progress in top bar or Jobs.',
+          'success'
+        );
         window.dispatchEvent(new CustomEvent('clipforge:refresh-jobs'));
       } else {
         const res = await apiClient.publishBatch({
@@ -513,6 +566,20 @@ export const usePublishStore = create<PublishState>((set, get) => ({
           caption,
           target_account_ids: Array.from(selectedAccountIds),
           targets,
+          ...(isNativeSchedule
+            ? {
+                schedule_mode: options?.scheduleMode,
+                scheduled_publish_at: options?.scheduledPublishAt,
+                interval_value: options?.intervalValue,
+                interval_unit: options?.intervalUnit,
+                daily_slots: options?.dailySlots,
+                utc_offset_minutes: options?.utcOffsetMinutes ?? -new Date().getTimezoneOffset(),
+                jitter_minutes: options?.jitterMinutes ?? 0,
+                platform_offsets_minutes: options?.platformOffsetsMinutes,
+                clip_schedules: options?.clipSchedules,
+                preserve_order: options?.preserveOrder ?? false,
+              }
+            : {}),
         });
 
         set({
@@ -523,10 +590,17 @@ export const usePublishStore = create<PublishState>((set, get) => ({
           currentClipProgress: 0,
           currentBatchIndex: 1,
           totalBatchCount: clips.length,
-          batchStageMsg: `Starting sequential batch publish for ${clips.length} clips...`,
+          batchStageMsg: isNativeSchedule
+            ? `Uploading & scheduling ${clips.length} clips natively on platforms...`
+            : `Starting sequential batch publish for ${clips.length} clips...`,
         });
         get().startBatchPublishPolling(res.batch_id, clips.length, clips[0]?.name || '');
-        showToast(`Batch publishing ${clips.length} clips in background — view progress in top bar or Jobs.`, 'success');
+        showToast(
+          isNativeSchedule
+            ? `Uploading & scheduling ${clips.length} clips on YouTube / Facebook — view progress in Jobs.`
+            : `Batch publishing ${clips.length} clips in background — view progress in top bar or Jobs.`,
+          'success'
+        );
         window.dispatchEvent(new CustomEvent('clipforge:refresh-jobs'));
       }
       return true;

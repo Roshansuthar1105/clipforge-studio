@@ -3,7 +3,7 @@ publisher/models.py — Data models for multi-account publishing operations.
 """
 
 from __future__ import annotations
-from typing import Optional, List, Any
+from typing import Optional, List, Dict, Any, Literal
 from pydantic import BaseModel, Field, model_validator
 
 
@@ -30,9 +30,17 @@ class FacebookPublishConfig(BaseModel):
 class PublishTarget(BaseModel):
     account_id: str
     platform: Optional[str] = "youtube"                    # "youtube" | "instagram" | "facebook"
+    scheduled_publish_at: Optional[str] = None             # Optional per-target ISO 8601 UTC timestamp
     youtube_config: Optional[YouTubePublishConfig] = None
     instagram_config: Optional[InstagramPublishConfig] = None
     facebook_config: Optional[FacebookPublishConfig] = None
+
+
+class BatchClipScheduleOverride(BaseModel):
+    clip_path: str
+    scheduled_publish_at: Optional[str] = None
+    title: Optional[str] = None
+    caption: Optional[str] = None
 
 
 class PublishRequest(BaseModel):
@@ -45,6 +53,7 @@ class PublishRequest(BaseModel):
     title: Optional[str] = None
     caption: Optional[str] = None
     privacy: Optional[str] = "public"
+    scheduled_publish_at: Optional[str] = None             # Native platform publish timestamp (ISO 8601 UTC)
 
     @model_validator(mode="before")
     @classmethod
@@ -74,6 +83,16 @@ class BatchPublishRequest(BaseModel):
     title_prefix: Optional[str] = None
     caption: Optional[str] = None
     privacy: Optional[str] = "public"
+    schedule_mode: Literal["immediate", "same_time", "interval", "daily_slots", "custom"] = "immediate"
+    scheduled_publish_at: Optional[str] = None
+    interval_value: Optional[int] = None
+    interval_unit: Literal["minutes", "hours", "days"] = "hours"
+    daily_slots: Optional[List[str]] = None                # ["10:00", "15:00", "20:00"] in user local time
+    utc_offset_minutes: int = 0                            # e.g. +330 for IST (UTC+05:30)
+    jitter_minutes: int = 0
+    platform_offsets_minutes: Optional[Dict[str, int]] = None
+    clip_schedules: Optional[List[BatchClipScheduleOverride]] = None
+    preserve_order: bool = False
 
     @model_validator(mode="before")
     @classmethod
@@ -83,11 +102,12 @@ class BatchPublishRequest(BaseModel):
                 data["title_prefix"] = data["title"]
             if not data.get("clip_paths") and data.get("clips"):
                 paths = []
+                extracted_overrides = []
                 for c in data["clips"]:
                     if isinstance(c, str):
                         paths.append(c)
                     elif isinstance(c, dict):
-                        paths.append(
+                        p = (
                             c.get("clip_url")
                             or c.get("clip_path")
                             or c.get("clip_name")
@@ -95,7 +115,17 @@ class BatchPublishRequest(BaseModel):
                             or c.get("name")
                             or ""
                         )
+                        paths.append(p)
+                        if c.get("scheduled_publish_at") or c.get("title") or c.get("caption"):
+                            extracted_overrides.append({
+                                "clip_path": p,
+                                "scheduled_publish_at": c.get("scheduled_publish_at"),
+                                "title": c.get("title"),
+                                "caption": c.get("caption"),
+                            })
                 data["clip_paths"] = paths
+                if extracted_overrides and not data.get("clip_schedules"):
+                    data["clip_schedules"] = extracted_overrides
             if not data.get("targets") and data.get("target_account_ids"):
                 from storage import find_account
                 targets = []
@@ -116,6 +146,8 @@ class TargetStatus(BaseModel):
     url: Optional[str] = None
     error: Optional[str] = None
     finished_at: Optional[str] = None
+    scheduled_for: Optional[str] = None
+    scheduling_mode: Optional[str] = None
 
 
 class PublishJobStatus(BaseModel):

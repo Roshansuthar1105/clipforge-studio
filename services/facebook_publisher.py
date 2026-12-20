@@ -20,6 +20,7 @@ Neither flow requires a publicly reachable URL.
 from __future__ import annotations
 
 import logging
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -37,6 +38,22 @@ logger = logging.getLogger(__name__)
 
 class FacebookPublishError(Exception):
     """Raised for known, handled Facebook API errors."""
+
+
+def validate_facebook_schedule_timestamp(scheduled_publish_time: int, *, as_reel: bool = True) -> int:
+    """Validate Meta's scheduled_publish_time window (10 min to 29 days for Reels; 10 min to 180 days for Videos)."""
+    ts = int(scheduled_publish_time)
+    now_ts = int(time.time())
+    if ts < now_ts + 600:
+        raise FacebookPublishError(
+            "Facebook requires scheduled_publish_time to be at least 10 minutes in the future."
+        )
+    max_days = 29 if as_reel else 180
+    if ts > now_ts + max_days * 86400:
+        raise FacebookPublishError(
+            f"Facebook {'Reels' if as_reel else 'Videos'} cannot be scheduled more than {max_days} days in advance."
+        )
+    return ts
 
 
 # ===========================================================================
@@ -131,20 +148,13 @@ async def _fb_reel_finish(
     token: str,
     title: str = "",
     description: str = "",
+    scheduled_publish_time: Optional[int] = None,
 ) -> None:
     """
     Phase 3 — Finalise the Reel upload and trigger Meta's processing pipeline.
 
-    Facebook handles the rest after this call returns.  The Reel will appear on
-    the Page within minutes once Meta finishes processing (no polling needed).
-
-    Args:
-        client: Shared httpx async client.
-        page_id: Facebook Page ID.
-        video_id: The video ID from Phase 1.
-        token: Page Access Token.
-        title: Optional Reel title.
-        description: Optional Reel description / caption.
+    Facebook handles the rest after this call returns.  When ``scheduled_publish_time``
+    is provided (Unix timestamp in seconds), ``video_state`` is set to ``SCHEDULED``.
     """
     settings = get_settings()
     url = f"{settings.graph_url}/{page_id}/video_reels"
@@ -152,14 +162,20 @@ async def _fb_reel_finish(
         "upload_phase": "finish",
         "video_id": video_id,
         "access_token": token,
-        "video_state": "PUBLISHED",
+        "video_state": "SCHEDULED" if scheduled_publish_time is not None else "PUBLISHED",
     }
+    if scheduled_publish_time is not None:
+        data["scheduled_publish_time"] = str(int(scheduled_publish_time))
     if title:
         data["title"] = title
     if description:
         data["description"] = description
 
-    logger.info("[FB Reels] Phase 3 – Finishing upload for video_id=%s with video_state=PUBLISHED", video_id)
+    logger.info(
+        "[FB Reels] Phase 3 – Finishing upload for video_id=%s with video_state=%s",
+        video_id,
+        data["video_state"],
+    )
     resp = await client.post(url, data=data)
     resp.raise_for_status()
     body = resp.json()
@@ -178,6 +194,7 @@ async def publish_facebook_reel(
     title: str = "",
     page_id: Optional[str] = None,
     page_access_token: Optional[str] = None,
+    scheduled_publish_time: Optional[int] = None,
 ) -> PublishResult:
     """
     Publish a vertical MP4 as a Facebook Page Reel.
@@ -236,11 +253,23 @@ async def publish_facebook_reel(
     # Execute 3-phase upload                                               #
     # ------------------------------------------------------------------ #
     try:
+        validated_sched_ts: Optional[int] = None
+        if scheduled_publish_time is not None:
+            validated_sched_ts = validate_facebook_schedule_timestamp(scheduled_publish_time, as_reel=True)
+
         permalink_url = ""
         async with httpx.AsyncClient(timeout=300) as client:
             video_id, upload_url = await _fb_reel_start(client, pid, token)
             await _fb_reel_upload(client, upload_url, video_path, token)
-            await _fb_reel_finish(client, pid, video_id, token, title=title, description=caption)
+            await _fb_reel_finish(
+                client,
+                pid,
+                video_id,
+                token,
+                title=title,
+                description=caption,
+                scheduled_publish_time=validated_sched_ts,
+            )
 
             try:
                 p_resp = await client.get(
@@ -257,11 +286,15 @@ async def publish_facebook_reel(
         if not permalink_url:
             permalink_url = f"/reel/{video_id}/"
 
+        details_dict = {"page_id": pid, "permalink_url": permalink_url}
+        if validated_sched_ts is not None:
+            details_dict["scheduled_publish_time"] = validated_sched_ts
+
         return PublishResult(
             platform=PublishPlatform.facebook_reels,
             status=PublishStatus.published,
             media_id=video_id,
-            details={"page_id": pid, "permalink_url": permalink_url},
+            details=details_dict,
         )
 
     except FacebookPublishError as exc:
@@ -426,6 +459,7 @@ async def _fb_video_finish(
     token: str,
     title: str = "",
     description: str = "",
+    scheduled_publish_time: Optional[int] = None,
 ) -> None:
     """
     Phase 3 — Finalise the Feed Video upload.
@@ -437,6 +471,7 @@ async def _fb_video_finish(
         token: Page Access Token.
         title: Optional video title.
         description: Optional video description / caption.
+        scheduled_publish_time: Optional Unix timestamp (seconds) to natively schedule on Facebook.
     """
     settings = get_settings()
     url = f"{settings.graph_url}/{page_id}/videos"
@@ -445,6 +480,9 @@ async def _fb_video_finish(
         "upload_session_id": upload_session_id,
         "access_token": token,
     }
+    if scheduled_publish_time is not None:
+        data["published"] = "false"
+        data["scheduled_publish_time"] = str(int(scheduled_publish_time))
     if title:
         data["title"] = title
     if description:
@@ -471,6 +509,7 @@ async def publish_facebook_video(
     title: str = "",
     page_id: Optional[str] = None,
     page_access_token: Optional[str] = None,
+    scheduled_publish_time: Optional[int] = None,
 ) -> PublishResult:
     """
     Publish an MP4 as a Facebook Page Feed Video using the 3-phase chunked
@@ -526,6 +565,10 @@ async def publish_facebook_video(
     # Execute 3-phase chunked upload                                       #
     # ------------------------------------------------------------------ #
     try:
+        validated_sched_ts: Optional[int] = None
+        if scheduled_publish_time is not None:
+            validated_sched_ts = validate_facebook_schedule_timestamp(scheduled_publish_time, as_reel=False)
+
         file_size = video_path.stat().st_size
 
         async with httpx.AsyncClient(timeout=300) as client:
@@ -536,14 +579,24 @@ async def publish_facebook_video(
                 client, pid, session_id, video_path, start_offset, end_offset, token
             )
             await _fb_video_finish(
-                client, pid, session_id, token, title=title, description=caption
+                client,
+                pid,
+                session_id,
+                token,
+                title=title,
+                description=caption,
+                scheduled_publish_time=validated_sched_ts,
             )
+
+        details_dict = {"page_id": pid, "upload_session_id": session_id}
+        if validated_sched_ts is not None:
+            details_dict["scheduled_publish_time"] = validated_sched_ts
 
         return PublishResult(
             platform=PublishPlatform.facebook_video,
             status=PublishStatus.published,
             media_id=video_id,
-            details={"page_id": pid, "upload_session_id": session_id},
+            details=details_dict,
         )
 
     except FacebookPublishError as exc:

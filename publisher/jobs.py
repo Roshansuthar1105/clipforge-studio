@@ -4,23 +4,25 @@ publisher/jobs.py — Background multi-account publisher orchestrator and live s
 
 import copy
 import os
+import random
 import re
 import uuid
 import datetime
 import threading
 import urllib.parse
 from pathlib import Path
-from typing import Optional
+from typing import Optional, List, Dict, Any
 from urllib.parse import quote
 from dotenv import load_dotenv
 
 from storage import find_account
 from services.media_utils import extract_part_number, find_file_in_dir
 from services.url_utils import get_public_base_url, is_local_url
-from publisher.models import PublishRequest, BatchPublishRequest, TargetStatus
-from publisher.youtube_publisher import upload_to_youtube
+from publisher.models import PublishRequest, BatchPublishRequest, PublishTarget, TargetStatus
+from publisher.youtube_publisher import upload_to_youtube, normalize_youtube_publish_at
 from publisher.instagram_publisher import publish_to_instagram_reel
 from publisher.history import record_publish_job
+from services.facebook_publisher import validate_facebook_schedule_timestamp
 
 _publish_jobs: dict[str, dict] = {}
 _batch_publish_jobs: dict[str, dict] = {}
@@ -272,6 +274,168 @@ def resolve_clip_file(clip_path_str: str) -> Path:
     raise FileNotFoundError(f"Clip file could not be found: '{clip_path_str}'")
 
 
+def _parse_iso_utc(ts_str: str) -> datetime.datetime:
+    """Parse an ISO 8601 timestamp string into a UTC-aware datetime."""
+    raw = (ts_str or "").strip()
+    if not raw:
+        raise ValueError("Scheduled timestamp cannot be empty")
+    dt = datetime.datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.timezone.utc)
+    return dt.astimezone(datetime.timezone.utc)
+
+
+def _format_iso_utc(dt: datetime.datetime) -> str:
+    return dt.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _apply_offset_iso(iso_str: Optional[str], offset_minutes: int) -> Optional[str]:
+    if not iso_str:
+        return None
+    if not offset_minutes:
+        return _format_iso_utc(_parse_iso_utc(iso_str))
+    dt = _parse_iso_utc(iso_str) + datetime.timedelta(minutes=int(offset_minutes))
+    return _format_iso_utc(dt)
+
+
+def compute_native_schedule_times(request: BatchPublishRequest) -> List[Dict[str, Any]]:
+    """
+    Resolve per-clip native schedule timestamps and optional title/caption overrides
+    for same_time, interval, daily_slots, custom, or immediate modes.
+    """
+    clip_paths = request.clip_paths or []
+    override_by_key: Dict[str, Any] = {}
+    for ov in request.clip_schedules or []:
+        override_by_key[ov.clip_path] = ov
+        override_by_key[Path(ov.clip_path).name] = ov
+
+    mode = (request.schedule_mode or "immediate").lower()
+    if mode == "immediate" and not request.scheduled_publish_at and not override_by_key:
+        return [{"scheduled_publish_at": None, "title": None, "caption": None} for _ in clip_paths]
+
+    base_dt: Optional[datetime.datetime] = None
+    if request.scheduled_publish_at:
+        base_dt = _parse_iso_utc(request.scheduled_publish_at)
+
+    # Pre-build daily slots generator in user local time if needed
+    local_slot_dts: List[datetime.datetime] = []
+    if mode == "daily_slots":
+        if base_dt is None:
+            raise ValueError("Start date/time is required for daily_slots scheduling mode")
+        raw_slots = sorted({s.strip() for s in (request.daily_slots or []) if s and ":" in s})
+        if not raw_slots:
+            raise ValueError("At least one daily time slot (HH:MM) is required")
+        parsed_slots: List[tuple[int, int]] = []
+        for s in raw_slots:
+            hh_str, mm_str = s.split(":", 1)
+            hh, mm = int(hh_str), int(mm_str)
+            if not (0 <= hh <= 23 and 0 <= mm <= 59):
+                raise ValueError(f"Invalid daily slot time: '{s}'")
+            parsed_slots.append((hh, mm))
+        parsed_slots.sort()
+
+        offset_td = datetime.timedelta(minutes=int(request.utc_offset_minutes or 0))
+        local_start = (base_dt + offset_td).replace(tzinfo=None)
+        cur_date = local_start.date()
+        while len(local_slot_dts) < len(clip_paths):
+            for hh, mm in parsed_slots:
+                cand_local = datetime.datetime.combine(cur_date, datetime.time(hour=hh, minute=mm))
+                if cand_local >= local_start:
+                    cand_utc = (cand_local - offset_td).replace(tzinfo=datetime.timezone.utc)
+                    local_slot_dts.append(cand_utc)
+                    if len(local_slot_dts) >= len(clip_paths):
+                        break
+            cur_date += datetime.timedelta(days=1)
+
+    interval_delta: Optional[datetime.timedelta] = None
+    if mode == "interval":
+        if base_dt is None:
+            raise ValueError("Start date/time is required for interval scheduling mode")
+        val = int(request.interval_value or 0)
+        if val <= 0:
+            raise ValueError("Interval value must be greater than 0")
+        unit = (request.interval_unit or "hours").lower()
+        if unit == "minutes":
+            interval_delta = datetime.timedelta(minutes=val)
+        elif unit == "days":
+            interval_delta = datetime.timedelta(days=val)
+        else:
+            interval_delta = datetime.timedelta(hours=val)
+
+    has_facebook = any((t.platform or "").lower() == "facebook" for t in (request.targets or []))
+    min_allowed_dt = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(
+        minutes=10 if has_facebook else 1,
+        seconds=15,
+    )
+
+    resolved: List[Dict[str, Any]] = []
+    for idx, cpath in enumerate(clip_paths):
+        ov = override_by_key.get(cpath) or override_by_key.get(Path(cpath).name)
+        explicit_iso = ov.scheduled_publish_at if ov and ov.scheduled_publish_at else None
+
+        dt_utc: Optional[datetime.datetime] = None
+        if explicit_iso:
+            dt_utc = _parse_iso_utc(explicit_iso)
+        elif mode == "same_time":
+            if base_dt is None:
+                raise ValueError("Target scheduled_publish_at is required for same_time mode")
+            dt_utc = base_dt
+        elif mode == "interval":
+            assert base_dt is not None and interval_delta is not None
+            dt_utc = base_dt + (interval_delta * idx)
+        elif mode == "daily_slots":
+            dt_utc = local_slot_dts[idx]
+        elif mode == "custom":
+            if base_dt is None:
+                raise ValueError(f"Missing scheduled timestamp for clip '{Path(cpath).name}'")
+            dt_utc = base_dt
+
+        if dt_utc is not None and not explicit_iso and mode in ("same_time", "interval", "daily_slots"):
+            jitter = int(request.jitter_minutes or 0)
+            if jitter > 0:
+                delta_min = random.randint(-jitter, jitter)
+                cand = dt_utc + datetime.timedelta(minutes=delta_min)
+                dt_utc = cand if cand >= min_allowed_dt else dt_utc
+
+        resolved.append({
+            "scheduled_publish_at": _format_iso_utc(dt_utc) if dt_utc else None,
+            "title": ov.title if ov else None,
+            "caption": ov.caption if ov else None,
+        })
+
+    return resolved
+
+
+def validate_native_schedule_targets(
+    targets: List[PublishTarget],
+    base_times_iso: List[Optional[str]],
+    platform_offsets_minutes: Optional[Dict[str, int]] = None,
+) -> None:
+    """Validate native schedule timestamps upfront before starting any upload job."""
+    offsets = {k.lower(): int(v) for k, v in (platform_offsets_minutes or {}).items()}
+    for base_iso in base_times_iso:
+        for t in targets:
+            plat = (t.platform or "").lower()
+            raw_iso = t.scheduled_publish_at or base_iso
+            if not raw_iso:
+                continue
+            eff_iso = raw_iso if t.scheduled_publish_at else _apply_offset_iso(raw_iso, offsets.get(plat, 0))
+            if not eff_iso:
+                continue
+
+            if plat == "instagram":
+                raise ValueError(
+                    "Instagram Graph API does not support native platform scheduling. "
+                    "Please deselect Instagram when scheduling natively, or use 'Publish Immediately'."
+                )
+            elif plat == "youtube":
+                normalize_youtube_publish_at(eff_iso)
+            elif plat == "facebook":
+                as_reel = t.facebook_config.as_reel if t.facebook_config is not None else True
+                ts = int(_parse_iso_utc(eff_iso).timestamp())
+                validate_facebook_schedule_timestamp(ts, as_reel=as_reel)
+
+
 def _run_publish_job(job_id: str, request: PublishRequest, clip_file: Path) -> None:
     now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
     cancel_event = _get_or_create_cancel_event(job_id)
@@ -322,12 +486,19 @@ def _run_publish_job(job_id: str, request: PublishRequest, clip_file: Path) -> N
 
         # Execute upload for this target
         platform = target.platform.lower()
+        target_sched_iso = target.scheduled_publish_at or request.scheduled_publish_at
+        if target_sched_iso:
+            target_sched_iso = _format_iso_utc(_parse_iso_utc(target_sched_iso))
 
         if platform == "youtube":
             def yt_progress(pct: int):
                 with _jobs_lock:
                     job["targets"][i]["progress"] = pct
-                    job["targets"][i]["stage"] = f"Uploading to YouTube... ({pct}%)"
+                    job["targets"][i]["stage"] = (
+                        f"Uploading & scheduling on YouTube... ({pct}%)"
+                        if target_sched_iso
+                        else f"Uploading to YouTube... ({pct}%)"
+                    )
 
             yt_cfg = target.youtube_config
             raw_single_title = (
@@ -353,12 +524,19 @@ def _run_publish_job(job_id: str, request: PublishRequest, clip_file: Path) -> N
                     privacy_status=privacy,
                     made_for_kids=kids,
                     progress_callback=yt_progress,
+                    publish_at=target_sched_iso,
                 )
                 with _jobs_lock:
                     job["targets"][i]["status"] = "success"
-                    job["targets"][i]["stage"] = "Published to YouTube Shorts!"
+                    job["targets"][i]["stage"] = (
+                        f"Scheduled on YouTube Shorts ({res.get('scheduled_publish_at') or target_sched_iso})"
+                        if target_sched_iso
+                        else "Published to YouTube Shorts!"
+                    )
                     job["targets"][i]["progress"] = 100
                     job["targets"][i]["url"] = res.get("shorts_url") or res.get("url")
+                    job["targets"][i]["scheduled_for"] = res.get("scheduled_publish_at") or target_sched_iso
+                    job["targets"][i]["scheduling_mode"] = "native_platform" if target_sched_iso else "immediate"
                     job["targets"][i]["finished_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
             except Exception as exc:
                 with _jobs_lock:
@@ -369,6 +547,15 @@ def _run_publish_job(job_id: str, request: PublishRequest, clip_file: Path) -> N
                     job["targets"][i]["finished_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
 
         elif platform == "instagram":
+            if target_sched_iso:
+                with _jobs_lock:
+                    job["targets"][i]["status"] = "failed"
+                    job["targets"][i]["stage"] = "Native scheduling unsupported by Instagram API"
+                    job["targets"][i]["progress"] = 0
+                    job["targets"][i]["error"] = "Instagram Graph API does not support native platform scheduling."
+                    job["targets"][i]["finished_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+                continue
+
             def ig_progress(pct: int, msg: str = ""):
                 with _jobs_lock:
                     job["targets"][i]["progress"] = pct
@@ -467,6 +654,7 @@ def _run_publish_job(job_id: str, request: PublishRequest, clip_file: Path) -> N
 
             page_id = account.get("channel_id")
             token = account.get("access_token")
+            sched_unix_ts = int(_parse_iso_utc(target_sched_iso).timestamp()) if target_sched_iso else None
 
             try:
                 import asyncio
@@ -481,6 +669,7 @@ def _run_publish_job(job_id: str, request: PublishRequest, clip_file: Path) -> N
                             title=video_title,
                             page_id=page_id,
                             page_access_token=token,
+                            scheduled_publish_time=sched_unix_ts,
                         )
                     )
                 else:
@@ -491,13 +680,17 @@ def _run_publish_job(job_id: str, request: PublishRequest, clip_file: Path) -> N
                             description=caption,
                             page_id=page_id,
                             page_access_token=token,
+                            scheduled_publish_time=sched_unix_ts,
                         )
                     )
 
                 if res.status.value == "published":
                     with _jobs_lock:
                         job["targets"][i]["status"] = "success"
-                        job["targets"][i]["stage"] = "Published to Facebook Reel!" if as_reel else "Published to Facebook Video!"
+                        if sched_unix_ts is not None:
+                            job["targets"][i]["stage"] = "Scheduled Facebook Reel!" if as_reel else "Scheduled Facebook Video!"
+                        else:
+                            job["targets"][i]["stage"] = "Published to Facebook Reel!" if as_reel else "Published to Facebook Video!"
                         job["targets"][i]["progress"] = 100
                         vid = res.media_id
                         permalink = res.details.get("permalink_url") if res.details else None
@@ -508,6 +701,8 @@ def _run_publish_job(job_id: str, request: PublishRequest, clip_file: Path) -> N
                         else:
                             fb_url = f"https://www.facebook.com/watch/?v={vid}" if vid else f"https://www.facebook.com/{page_id}"
                         job["targets"][i]["url"] = fb_url
+                        job["targets"][i]["scheduled_for"] = target_sched_iso
+                        job["targets"][i]["scheduling_mode"] = "native_platform" if target_sched_iso else "immediate"
                         job["targets"][i]["finished_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
                 else:
                     raise Exception(res.error_message or "Facebook publish failed")
@@ -570,17 +765,23 @@ def _run_publish_job(job_id: str, request: PublishRequest, clip_file: Path) -> N
 
 
 def start_publish_job(request: PublishRequest) -> dict:
-    """Validate clip file, create job record, and dispatch background thread."""
+    """Validate clip file and native schedule params, create job record, and dispatch background thread."""
     clip_file = resolve_clip_file(request.clip_path)
+    targets_list = request.targets or []
+    validate_native_schedule_targets(
+        targets_list,
+        [request.scheduled_publish_at] if request.scheduled_publish_at else [None],
+    )
 
     job_id = uuid.uuid4().hex
     now = datetime.datetime.now(datetime.timezone.utc).isoformat()
 
     targets_status = []
-    for t in request.targets:
+    for t in targets_list:
         acc = find_account(t.account_id)
         alias = acc.get("alias", t.platform) if acc else t.account_id
         avatar_url = acc.get("avatar_url") if acc else None
+        eff_sched = t.scheduled_publish_at or request.scheduled_publish_at
         targets_status.append({
             "account_id": t.account_id,
             "account_alias": alias,
@@ -592,6 +793,8 @@ def start_publish_job(request: PublishRequest) -> dict:
             "url": None,
             "error": None,
             "finished_at": None,
+            "scheduled_for": eff_sched,
+            "scheduling_mode": "native_platform" if eff_sched else "immediate",
         })
 
     job_entry = {
@@ -601,6 +804,7 @@ def start_publish_job(request: PublishRequest) -> dict:
         "title": request.title or clip_file.stem.replace("_", " "),
         "caption": request.caption or "",
         "privacy": request.privacy or "public",
+        "scheduled_for": request.scheduled_publish_at,
         "started_at": now,
         "status": "uploading",
         "last_stage": "uploading",
@@ -714,8 +918,14 @@ def _run_batch_publish_job(batch_id: str, request: BatchPublishRequest, start_in
             stem_clean = re.sub(r"[\s\-_]+\d+$", "", stem_clean).strip()
             clean_prefix = stem_clean or "Video"
 
-        # Format title cleanly
-        if "{part}" in clean_prefix.lower():
+        # Format title cleanly (check per-clip override first)
+        resolved_sched_list = batch.get("clip_schedules_resolved") or []
+        clip_sched_entry = resolved_sched_list[clip_idx] if clip_idx < len(resolved_sched_list) else {}
+        clip_base_sched_iso = clip_sched_entry.get("scheduled_publish_at")
+
+        if clip_sched_entry.get("title"):
+            clip_title = str(clip_sched_entry["title"]).strip()
+        elif "{part}" in clean_prefix.lower():
             clip_title = re.sub(r"\{part\}", str(actual_part_num), clean_prefix, flags=re.IGNORECASE)
         elif "{n}" in clean_prefix.lower():
             clip_title = re.sub(r"\{n\}", str(actual_part_num), clean_prefix, flags=re.IGNORECASE)
@@ -724,7 +934,7 @@ def _run_batch_publish_job(batch_id: str, request: BatchPublishRequest, start_in
         else:
             clip_title = clean_prefix
 
-        clip_caption = (request.caption or clip_title)
+        clip_caption = (clip_sched_entry.get("caption") or request.caption or clip_title)
         if "{part}" in clip_caption.lower():
             clip_caption = re.sub(r"\{part\}", str(actual_part_num), clip_caption, flags=re.IGNORECASE)
         if "{n}" in clip_caption.lower():
@@ -790,6 +1000,11 @@ def _run_batch_publish_job(batch_id: str, request: BatchPublishRequest, start_in
                 continue
 
             platform = target.platform.lower()
+            platform_offsets = {k.lower(): int(v) for k, v in (request.platform_offsets_minutes or {}).items()}
+            eff_sched_iso = (
+                target.scheduled_publish_at
+                or _apply_offset_iso(clip_base_sched_iso, platform_offsets.get(platform, 0))
+            )
             upload_succeeded = False
             last_target_err = ""
 
@@ -807,19 +1022,33 @@ def _run_batch_publish_job(batch_id: str, request: BatchPublishRequest, start_in
                         def yt_progress(pct: int):
                             _update_batch_target_progress(target_idx, pct, account.get("alias", "YouTube"))
 
+                        yt_cfg = target.youtube_config
+                        yt_tags = (yt_cfg.tags if yt_cfg and yt_cfg.tags else None) or ["ClipForge", "Shorts"]
+                        yt_privacy = (yt_cfg.privacy if yt_cfg else None) or request.privacy or "public"
+                        yt_kids = yt_cfg.made_for_kids if yt_cfg else False
+                        yt_cat = yt_cfg.category_id if yt_cfg else "22"
+
                         res = upload_to_youtube(
                             account=account,
                             video_path=clip_file,
                             title=clip_title,
                             description=clip_caption,
-                            tags=["ClipForge", "Shorts"],
-                            privacy_status=request.privacy or "public",
+                            tags=yt_tags,
+                            category_id=yt_cat,
+                            privacy_status=yt_privacy,
+                            made_for_kids=yt_kids,
                             progress_callback=yt_progress,
+                            publish_at=eff_sched_iso,
                         )
                         with _jobs_lock:
                             batch["clips"][clip_idx]["targets"][target_idx]["status"] = "success"
                             batch["clips"][clip_idx]["targets"][target_idx]["progress"] = 100
                             batch["clips"][clip_idx]["targets"][target_idx]["url"] = res.get("shorts_url") or res.get("url")
+                            batch["clips"][clip_idx]["targets"][target_idx]["scheduled_for"] = res.get("scheduled_publish_at") or eff_sched_iso
+                            batch["clips"][clip_idx]["targets"][target_idx]["scheduling_mode"] = "native_platform" if eff_sched_iso else "immediate"
+                            batch["clips"][clip_idx]["targets"][target_idx]["stage"] = (
+                                f"Scheduled on YouTube ({eff_sched_iso})" if eff_sched_iso else "Published to YouTube Shorts!"
+                            )
                             batch["clips"][clip_idx]["targets"][target_idx]["error"] = None
                             batch["clips"][clip_idx]["targets"][target_idx]["finished_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
                         _update_batch_target_progress(target_idx, 100, account.get("alias", "YouTube"))
@@ -827,6 +1056,8 @@ def _run_batch_publish_job(batch_id: str, request: BatchPublishRequest, start_in
                         break
 
                     elif platform == "instagram":
+                        if eff_sched_iso:
+                            raise ValueError("Instagram Graph API does not support native platform scheduling.")
                         def ig_progress(pct: int, msg: str = ""):
                             _update_batch_target_progress(target_idx, pct, account.get("alias", "Instagram"))
 
@@ -894,6 +1125,7 @@ def _run_batch_publish_job(batch_id: str, request: BatchPublishRequest, start_in
                         as_reel = fb_cfg.as_reel if fb_cfg is not None else True
                         page_id = account.get("channel_id")
                         token = account.get("access_token")
+                        sched_unix_ts = int(_parse_iso_utc(eff_sched_iso).timestamp()) if eff_sched_iso else None
 
                         import asyncio
                         from services.facebook_publisher import publish_facebook_reel, publish_facebook_video
@@ -907,6 +1139,7 @@ def _run_batch_publish_job(batch_id: str, request: BatchPublishRequest, start_in
                                     title=clip_title,
                                     page_id=page_id,
                                     page_access_token=token,
+                                    scheduled_publish_time=sched_unix_ts,
                                 )
                             )
                         else:
@@ -917,6 +1150,7 @@ def _run_batch_publish_job(batch_id: str, request: BatchPublishRequest, start_in
                                     description=clip_caption,
                                     page_id=page_id,
                                     page_access_token=token,
+                                    scheduled_publish_time=sched_unix_ts,
                                 )
                             )
 
@@ -933,6 +1167,13 @@ def _run_batch_publish_job(batch_id: str, request: BatchPublishRequest, start_in
                                 else:
                                     fb_url = f"https://www.facebook.com/watch/?v={vid}" if vid else f"https://www.facebook.com/{page_id}"
                                 batch["clips"][clip_idx]["targets"][target_idx]["url"] = fb_url
+                                batch["clips"][clip_idx]["targets"][target_idx]["scheduled_for"] = eff_sched_iso
+                                batch["clips"][clip_idx]["targets"][target_idx]["scheduling_mode"] = "native_platform" if eff_sched_iso else "immediate"
+                                batch["clips"][clip_idx]["targets"][target_idx]["stage"] = (
+                                    ("Scheduled Facebook Reel!" if as_reel else "Scheduled Facebook Video!")
+                                    if eff_sched_iso
+                                    else ("Published to Facebook Reel!" if as_reel else "Published to Facebook Video!")
+                                )
                                 batch["clips"][clip_idx]["targets"][target_idx]["error"] = None
                                 batch["clips"][clip_idx]["targets"][target_idx]["finished_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
                             _update_batch_target_progress(target_idx, 100, account.get("alias", "Facebook"))
@@ -999,6 +1240,8 @@ def _run_batch_publish_job(batch_id: str, request: BatchPublishRequest, start_in
                 "clip_name": clip_file.name,
                 "title": clip_title,
                 "caption": clip_caption,
+                "scheduled_for": clip_base_sched_iso,
+                "schedule_mode": request.schedule_mode,
                 "status": clip_status,
                 "started_at": batch["started_at"],
                 "finished_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
@@ -1045,11 +1288,19 @@ def start_batch_publish_job(request: BatchPublishRequest) -> dict:
     batch_id = uuid.uuid4().hex
     now = datetime.datetime.now(datetime.timezone.utc).isoformat()
 
-    if request.clip_paths and len(request.clip_paths) > 1:
+    if request.clip_paths and len(request.clip_paths) > 1 and not request.preserve_order:
         request.clip_paths = sorted(request.clip_paths, key=extract_part_number)
 
+    resolved_schedules = compute_native_schedule_times(request)
+    validate_native_schedule_targets(
+        request.targets or [],
+        [item.get("scheduled_publish_at") for item in resolved_schedules],
+        platform_offsets_minutes=request.platform_offsets_minutes,
+    )
+
+    platform_offsets = {k.lower(): int(v) for k, v in (request.platform_offsets_minutes or {}).items()}
     clips_list = []
-    for clip_path in request.clip_paths:
+    for clip_idx, clip_path in enumerate(request.clip_paths or []):
         job_id = uuid.uuid4().hex
         try:
             resolved = resolve_clip_file(clip_path)
@@ -1057,10 +1308,13 @@ def start_batch_publish_job(request: BatchPublishRequest) -> dict:
         except Exception:
             c_name = Path(clip_path).name
 
+        clip_sched_iso = resolved_schedules[clip_idx].get("scheduled_publish_at") if clip_idx < len(resolved_schedules) else None
         targets_status = []
-        for t in request.targets:
+        for t in request.targets or []:
             acc = find_account(t.account_id)
             alias = acc.get("alias", t.platform) if acc else t.account_id
+            plat = (t.platform or "").lower()
+            eff_sched = t.scheduled_publish_at or _apply_offset_iso(clip_sched_iso, platform_offsets.get(plat, 0))
             targets_status.append({
                 "account_id": t.account_id,
                 "account_alias": alias,
@@ -1070,26 +1324,31 @@ def start_batch_publish_job(request: BatchPublishRequest) -> dict:
                 "url": None,
                 "error": None,
                 "finished_at": None,
+                "scheduled_for": eff_sched,
+                "scheduling_mode": "native_platform" if eff_sched else "immediate",
             })
 
         clips_list.append({
             "job_id": job_id,
             "clip_path": clip_path,
             "clip_name": c_name,
+            "scheduled_for": clip_sched_iso,
             "targets": targets_status,
         })
 
     batch_entry = {
         "batch_id": batch_id,
         "started_at": now,
-        "total_clips": len(request.clip_paths),
+        "schedule_mode": request.schedule_mode,
+        "clip_schedules_resolved": resolved_schedules,
+        "total_clips": len(request.clip_paths or []),
         "current_clip_index": 0,
         "current_clip_number": 1,
         "current_clip_name": clips_list[0]["clip_name"] if clips_list else "",
         "current_clip_progress": 0,
         "progress": 0,
-        "message": f"Queued {len(request.clip_paths)} files for posting...",
-        "stage_msg": f"Queued {len(request.clip_paths)} files for posting...",
+        "message": f"Queued {len(request.clip_paths or [])} files for posting...",
+        "stage_msg": f"Queued {len(request.clip_paths or [])} files for posting...",
         "clips": clips_list,
         "all_done": False,
         "status": "running",

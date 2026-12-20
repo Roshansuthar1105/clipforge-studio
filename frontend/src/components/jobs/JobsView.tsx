@@ -919,6 +919,12 @@ export const JobsView: React.FC = () => {
                               #{rec.job_id.slice(0, 8)}
                             </span>
                           )}
+                          {rec.scheduled_for && (
+                            <Badge variant="purple" className="text-[10px]">
+                              <Calendar className="size-3 mr-1" />
+                              Scheduled: {new Date(rec.scheduled_for).toLocaleString()}
+                            </Badge>
+                          )}
                         </div>
                         <div className="mt-0.5 flex items-center gap-2 text-[11px] text-muted-foreground">
                           <span className="max-w-xs truncate font-mono text-slate-500">{rec.clip_name}</span>
@@ -1009,6 +1015,16 @@ export const JobsView: React.FC = () => {
                                 <p className="line-clamp-2 rounded bg-rose-950/30 p-1.5 font-mono text-[10px] text-rose-300">
                                   {tgt.error}
                                 </p>
+                              )}
+
+                              {tgt.scheduled_for && (
+                                <div className="flex items-center gap-1.5 text-[10px] font-mono text-purple-300">
+                                  <Clock className="size-3 text-purple-400" />
+                                  <span>
+                                    {tgt.scheduling_mode === 'native_platform' ? 'Platform Scheduled:' : 'Scheduled:'}{' '}
+                                    {new Date(tgt.scheduled_for).toLocaleString()}
+                                  </span>
+                                </div>
                               )}
 
                               {tgt.url && (

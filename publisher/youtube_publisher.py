@@ -3,6 +3,7 @@ publisher/youtube_publisher.py — Upload video clips to YouTube via Data API v3
 """
 
 import os
+import datetime
 from pathlib import Path
 from typing import Callable, Optional
 from googleapiclient.http import MediaFileUpload
@@ -10,6 +11,21 @@ from googleapiclient.errors import HttpError
 
 from accounts.youtube_oauth import get_youtube_service
 from storage import upsert_account
+
+
+def normalize_youtube_publish_at(publish_at: str) -> str:
+    """Validate and normalize an ISO 8601 timestamp into UTC (`YYYY-MM-DDTHH:MM:SSZ`) for YouTube `status.publishAt`."""
+    raw = (publish_at or "").strip()
+    if not raw:
+        raise ValueError("Scheduled publish_at timestamp cannot be empty")
+    dt = datetime.datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.timezone.utc)
+    dt_utc = dt.astimezone(datetime.timezone.utc)
+    now_utc = datetime.datetime.now(datetime.timezone.utc)
+    if dt_utc <= now_utc + datetime.timedelta(seconds=30):
+        raise ValueError("YouTube scheduled publishAt time must be in the future")
+    return dt_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def upload_to_youtube(
@@ -22,19 +38,37 @@ def upload_to_youtube(
     privacy_status: str = "public",
     made_for_kids: bool = False,
     progress_callback: Optional[Callable[[int], None]] = None,
+    publish_at: Optional[str] = None,
 ) -> dict:
     """
     Perform resumable chunked upload to YouTube for the given account.
-    Returns: {"video_id": str, "url": str, "shorts_url": str}
+    When `publish_at` is set, uploads as private with `status.publishAt` so YouTube auto-publishes natively.
+    Returns: {"video_id": str, "url": str, "shorts_url": str, ...}
     """
     if not video_path.exists():
         raise FileNotFoundError(f"Video file not found at: {video_path}")
+
+    normalized_publish_at: Optional[str] = None
+    if publish_at:
+        normalized_publish_at = normalize_youtube_publish_at(publish_at)
 
     # Build service and get refreshed account if token was refreshed
     youtube, refreshed_account = get_youtube_service(account)
     upsert_account(refreshed_account)
 
     safe_title = (title or "ClipForge Short")[:100]
+    effective_privacy = (
+        "private"
+        if normalized_publish_at
+        else (privacy_status.lower() if privacy_status.lower() in ("public", "private", "unlisted") else "public")
+    )
+    status_body: dict = {
+        "privacyStatus": effective_privacy,
+        "selfDeclaredMadeForKids": bool(made_for_kids),
+    }
+    if normalized_publish_at:
+        status_body["publishAt"] = normalized_publish_at
+
     body = {
         "snippet": {
             "title": safe_title,
@@ -42,10 +76,7 @@ def upload_to_youtube(
             "tags": tags or ["Shorts", "ClipForge"],
             "categoryId": category_id or "22",
         },
-        "status": {
-            "privacyStatus": privacy_status.lower() if privacy_status.lower() in ("public", "private", "unlisted") else "public",
-            "selfDeclaredMadeForKids": bool(made_for_kids),
-        },
+        "status": status_body,
     }
 
     # Use 5MB chunks for reliable resumable upload

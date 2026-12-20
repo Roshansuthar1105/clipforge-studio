@@ -18,6 +18,7 @@ import {
   Search,
   Clock,
   Check,
+  Calendar,
 } from 'lucide-react';
 import { useLibraryStore } from '@/stores/useLibraryStore';
 import { sortClipsByPart } from '@/utils/clipUtils';
@@ -39,7 +40,7 @@ import { cn } from '@/lib/utils';
 interface LibraryViewProps {
   onOpenPhonePlayer: (url: string, name: string) => void;
   onOpenSubtitleStudio: (name: string, url: string, groupOptions?: { folderPath: string; count: number }) => void;
-  onOpenPublishModal: (clips: { name: string; url: string; thumb?: string }[]) => void;
+  onOpenPublishModal: (clips: { name: string; url: string; thumb?: string }[], initialMode?: 'now' | 'schedule') => void;
   onOpenViralModal: (sourceFile: string) => void;
   onSliceInStudio: (downloadUrl: string) => void;
 }
@@ -210,12 +211,30 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                         name: c.name,
                         url: c.url,
                         thumb: c.thumb_url,
-                      }))
+                      })),
+                      'now'
                     )
                   }
                 >
                   <Share2 data-icon="inline-start" />
                   Publish Selected ({selectedClips.size})
+                </Button>
+                <Button
+                  size="sm"
+                  className="bg-gradient-to-r from-purple-600 to-indigo-600 text-white hover:from-purple-500 hover:to-indigo-500"
+                  onClick={() =>
+                    onOpenPublishModal(
+                      selectedClipsArray.map((c) => ({
+                        name: c.name,
+                        url: c.url,
+                        thumb: c.thumb_url,
+                      })),
+                      'schedule'
+                    )
+                  }
+                >
+                  <Calendar data-icon="inline-start" />
+                  Schedule Selected ({selectedClips.size})
                 </Button>
                 <Button variant="ghost" size="sm" onClick={clearSelection}>
                   Clear
@@ -289,6 +308,26 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                               Select All
                             </>
                           )}
+                        </Button>
+
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          className="border-purple-500/30 bg-purple-500/10 text-purple-300 hover:bg-purple-500/20 hover:text-purple-200"
+                          onClick={() =>
+                            onOpenPublishModal(
+                              sortClipsByPart(group.clips).map((c) => ({
+                                name: c.name,
+                                url: c.url,
+                                thumb: c.thumb_url,
+                              })),
+                              'schedule'
+                            )
+                          }
+                          title="Upload & schedule all clips in this folder on YouTube / Facebook"
+                        >
+                          <Calendar data-icon="inline-start" />
+                          Schedule Folder
                         </Button>
 
                         <Button

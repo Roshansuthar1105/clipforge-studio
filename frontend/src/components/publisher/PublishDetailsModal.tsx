@@ -170,13 +170,13 @@ export const PublishDetailsModal: React.FC<PublishDetailsModalProps> = ({
                 </div>
               )}
 
-              {isScheduled && (item as any).scheduled_time && (
+              {((isScheduled && (item as any).scheduled_time) || (item as any).scheduled_for) && (
                 <div>
                   <span className="text-[10px] text-purple-400 uppercase font-bold block flex items-center gap-1">
-                    <Clock className="w-3 h-3" /> Scheduled Time
+                    <Clock className="w-3 h-3" /> Scheduled Release Time
                   </span>
                   <span className="text-purple-300 font-mono text-[11px]">
-                    {new Date((item as any).scheduled_time).toLocaleString()}
+                    {new Date((item as any).scheduled_time || (item as any).scheduled_for).toLocaleString()}
                   </span>
                 </div>
               )}
@@ -252,6 +252,16 @@ export const PublishDetailsModal: React.FC<PublishDetailsModalProps> = ({
                     {tgt.stage && (
                       <div className="text-[11px] text-slate-400 font-mono px-2 py-1 rounded-lg bg-black/30 border border-white/5">
                         {tgt.stage}
+                      </div>
+                    )}
+
+                    {tgt.scheduled_for && (
+                      <div className="text-[11px] text-purple-300 font-mono px-2 py-1 rounded-lg bg-purple-950/30 border border-purple-500/20 flex items-center gap-1.5">
+                        <Clock className="w-3.5 h-3.5 text-purple-400" />
+                        <span>
+                          {tgt.scheduling_mode === 'native_platform' ? 'Native Platform Schedule:' : 'Scheduled:'}{' '}
+                          {new Date(tgt.scheduled_for).toLocaleString()}
+                        </span>
                       </div>
                     )}
 
